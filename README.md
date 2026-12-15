@@ -10,6 +10,7 @@
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)
 ![Status](https://img.shields.io/badge/status-beta-orange)
+[![CI](https://github.com/ezbg/win-roll-lock/actions/workflows/ci.yml/badge.svg)](https://github.com/ezbg/win-roll-lock/actions/workflows/ci.yml)
 
 </div>
 
@@ -152,6 +153,19 @@ Everything lives in `C:\ProgramData\win-roll-lock\` (admin-only):
 | `src\` | Scripts run by the scheduled task |
 
 Plus a **scheduled task** named `win-roll-lock`, running under `SYSTEM`.
+
+---
+
+## 🧪 Tests
+
+The time logic (NTP decoding, clock-rollback detection, password format) is pure and covered by [Pester](https://pester.dev) tests:
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -SkipPublisherCheck
+Invoke-Pester -Path .\tests -Output Detailed
+```
+
+CI runs PSScriptAnalyzer and the tests on Windows PowerShell 5.1 for every push and pull request. The tests never touch the network, the clock or any account.
 
 ---
 
