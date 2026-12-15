@@ -41,7 +41,8 @@ No configuration needed — the script picks the right one for you on install.
 
 ## 🚀 Install
 
-> **Just double-click `Setup\Install.ps1`** — nothing else to do.
+> **Just double-click `Setup\Install.cmd`** — nothing else to do.
+> (Double-clicking a `.ps1` opens it in Notepad; the `.cmd` launcher runs it with PowerShell.)
 
 The script will:
 
@@ -68,15 +69,15 @@ The script will:
 
 ## 🗑️ Uninstall
 
-> **Just double-click `Setup\Uninstall.ps1`** — nothing else to do.
+> **Just double-click `Setup\Uninstall.cmd`** — nothing else to do.
 
 The script will:
 
 1. Ask for confirmation
-2. Remove the scheduled task
-3. Restore the original security policy (from the backup made at install)
-4. Offer to delete the accounts it created
-5. Ask if you want to set a fixed password (if the account still exists)
+2. Stop and remove the scheduled task
+3. Offer to delete the accounts it created
+4. Ask for a fixed password (if the account still exists)
+5. Restore the original security policy (from the backup made at install), *after* the fixed password so a short one is still accepted
 6. Clean up its files
 
 Use `-KeepFiles` if you want to preserve `C:\ProgramData\win-roll-lock\` for inspection.
@@ -98,32 +99,40 @@ The MasterCode is **never** valid when the clock is fine. It's a safety net, not
 
 ## 🔁 Reliability — when does the password actually refresh?
 
-The scheduled task fires on **9 different triggers**, so the daily code is always up to date when you need it:
+The scheduled task fires on **9 triggers**, so the daily code is always up to date when you need it:
 
 | Trigger | What it catches |
 |---|---|
 | `BootTrigger` | Cold boot |
-| `ResumeTrigger` | Wake from sleep / hibernation |
-| `SessionStateChangeTrigger` | Unlock (`Win+L`) |
+| `SessionStateChangeTrigger` — SessionLock | Lock (`Win+L`): the code is refreshed for the next unlock |
+| `SessionStateChangeTrigger` — ConsoleDisconnect | Switch user / disconnect |
 | `LogonTrigger` | Any user logon |
 | `CalendarTrigger` + `Repetition` (every 15 min) | Baseline — guarantees a refresh at most 15 min after midnight |
-| `EventTrigger` — Power-Troubleshooter / EventID 1 | Modern Standby exit |
-| `EventTrigger` — Kernel-Power / EventID 107 | Legacy sleep resume |
+| `EventTrigger` — Power-Troubleshooter / EventID 1 | Wake from sleep / Modern Standby (no delay) |
+| `EventTrigger` — Kernel-Power / EventID 107 | Legacy sleep resume (no delay) |
 | `EventTrigger` — NetworkProfile / EventID 10000 | Network profile change |
-| `EventTrigger` — WLAN-AutoConfig / EventID 8001 | Wi-Fi reconnection |
+| `EventTrigger` — WLAN-AutoConfig / EventID 8001 | Wi-Fi reconnection (only added if the machine has Wi-Fi) |
+
+**Local first, network second.** On every run the code is computed from the local clock and applied *immediately*, then the network check runs. After waking the laptop the right code is in place within a couple of seconds, instead of waiting on NTP / HTTP timeouts. If the code is refused right after opening the lid, wait 3 seconds and retry.
 
 ### Offline behavior
 
 No network? The password still rotates — it's computed from **the local system clock**, not from the network. NTP / HTTP is only used to *validate* that the clock hasn't been tampered with or reset.
 
-| Situation | Mode | Password used |
-|---|---|---|
-| Online, clock OK | `SYNC` | Day/month from network-corrected time |
-| Offline, clock OK | `OFFLINE_OK` | Day/month from local time ✅ |
-| Network check skipped (cache < 30 min) | `CACHED` | Day/month from local time ✅ |
-| Offline **and** clock rolled back | `FALLBACK` | **MasterCode** |
+| Situation | Mode | Password used | Banner |
+|---|---|---|---|
+| Online, clock OK | `SYNC` | Day/month from network-corrected time | none |
+| Network check skipped (cache < 30 min) | `CACHED` | Day/month from local time ✅ | none |
+| Offline, clock OK, network check < 24 h ago | `OFFLINE_OK` | Day/month from local time ✅ | none |
+| Offline, clock OK, no network check for 24 h | `OFFLINE_OK` | Day/month from local time ✅ | "date not verified since …" |
+| Offline **and** clock rolled back (dead CMOS) | `FALLBACK` | **MasterCode** | "use the MasterCode" |
+| Clock rolled back but online | `SYNC` | Real date, clock fixed | none |
 
-A network cache (`last_sync.txt`) limits NTP queries to once every 30 minutes, so the 15-minute repetition doesn't hammer public time servers.
+**Network time is never trusted blindly.** A network time is used only if it matches the local clock (±2 min), or if **two independent sources agree** (±1 min). NTP replies that are refusals or unsynchronised ("Kiss-o'-Death", stratum 0, zero timestamp) are rejected. Before v1.1 such a reply was read as 1 January 1900: password `0101` and Windows clock set to 1900.
+
+A network cache (`last_sync.txt`) limits NTP queries to once every 30 minutes, so the 15-minute repetition doesn't hammer public time servers. The cache is ignored when the local clock looks wrong.
+
+**The state is only saved once the new password is verified.** If Windows refuses it (or the password was changed by hand), the next run fixes it instead of believing it is up to date.
 
 ---
 
@@ -152,7 +161,7 @@ Plus a **scheduled task** named `win-roll-lock`, running under `SYSTEM`.
 - **Windows Hello** stays separate — use the **Password** option at the logon screen
 - A BIOS clock running **ahead** without network can't be detected
 - Password complexity and minimum length are disabled **machine-wide** while installed (required for `ddMM`-style passwords)
-- HTTP time fallback temporarily bypasses TLS certificate validation (documented in `Time-Sync.ps1`)
+- HTTP time fallback temporarily bypasses TLS certificate validation (documented in `Time-Sync.ps1`); a time from it is only used when confirmed by the clock or a second source
 - Doesn't protect against a malicious admin
 
 ---

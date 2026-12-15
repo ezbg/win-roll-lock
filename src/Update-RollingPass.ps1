@@ -1,7 +1,15 @@
 # Update-RollingPass.ps1 : coeur du systeme (heure fiable, decision, mot de passe, banniere)
+#
+# Ordre des operations (important pour le reveil / demarrage) :
+#   1. Decision LOCALE (horloge + dernier instant valide), sans reseau.
+#      Si l'horloge est coherente, le code du jour est applique TOUT DE SUITE : l'ecran de
+#      connexion est deja affiche au reveil, il ne doit pas attendre les timeouts NTP / HTTP.
+#   2. Verification RESEAU (sauf cache < 30 min). Toujours tentee si l'horloge locale est douteuse.
+#   3. Decision finale, recalage de l'horloge si besoin, code definitif, banniere.
 [CmdletBinding()]
 param(
     [switch]$DryRun,
+    [switch]$NoNetwork,
     [string]$Root
 )
 
@@ -12,128 +20,132 @@ if (-not $Root) { $Root = Split-Path $PSScriptRoot -Parent }
 . (Join-Path $PSScriptRoot 'Time-Sync.ps1')
 Set-WRLRoot $Root
 
+function Read-UtcFile {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $null }
+    try {
+        $raw = (Get-Content $Path -Raw).Trim()
+        return [datetime]::Parse($raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    } catch {
+        Write-Log "$(Split-Path $Path -Leaf) illisible: $($_.Exception.Message)" 'WARN'
+        return $null
+    }
+}
+
+function Get-TargetPassword {
+    param($Decision, $Cfg)
+    if ($Decision.Mode -eq 'FALLBACK') { return [string]$Cfg.MasterCode }
+    $localNow = [TimeZoneInfo]::ConvertTimeFromUtc($Decision.Utc, [TimeZoneInfo]::Local)
+    return (Get-RollingPassword -LocalDate $localNow -Format ([string]$Cfg.Format) -Prefix ([string]$Cfg.Prefix))
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Global\win-roll-lock')
 $have  = $false
 try {
-    $have = $mutex.WaitOne(90000)
+    try { $have = $mutex.WaitOne(90000) }
+    catch [System.Threading.AbandonedMutexException] { $have = $true }   # instance precedente tuee : on reprend la main
     if (-not $have) { Write-Log 'Mutex non obtenu, abandon' 'WARN'; exit 2 }
 
-    $cfg = Get-Content (Get-WRLPath 'config.json') -Raw | ConvertFrom-Json
-
-    # Dernier instant valide connu
-    $lastPath  = Get-WRLPath 'last_known_time.txt'
-    $lastKnown = $null
-    if (Test-Path $lastPath) {
-        try {
-            $raw = (Get-Content $lastPath -Raw).Trim()
-            $lastKnown = [datetime]::Parse($raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-        } catch { Write-Log "last_known_time.txt illisible: $($_.Exception.Message)" 'WARN' }
-    }
-
-    # Cache reseau : evite d'interroger NTP a chaque execution.
-    # On ne re-tente NTP que si la derniere synchro reussie a plus de 30 min.
+    $cfg     = Get-Content (Get-WRLPath 'config.json') -Raw | ConvertFrom-Json
+    $minYear = [int]$cfg.MinYear
+    $lastPath     = Get-WRLPath 'last_known_time.txt'
     $lastSyncPath = Get-WRLPath 'last_sync.txt'
-    $skipNetwork  = $false
-    if (Test-Path $lastSyncPath) {
-        try {
-            $rawSync   = (Get-Content $lastSyncPath -Raw).Trim()
-            $lastSync  = [datetime]::Parse($rawSync, [System.Globalization.CultureInfo]::InvariantCulture,
-                                          [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-            $ageMin    = ((Get-Date).ToUniversalTime() - $lastSync).TotalMinutes
-            if ($ageMin -ge 0 -and $ageMin -lt 30) { $skipNetwork = $true }
-        } catch { Write-Log "last_sync.txt illisible: $($_.Exception.Message)" 'WARN' }
+    $lastKnown = Read-UtcFile $lastPath
+    $lastSync  = Read-UtcFile $lastSyncPath
+
+    # ------------------------------------------------------------
+    # 1. Decision locale
+    # ------------------------------------------------------------
+    $sysUtc = [datetime]::UtcNow
+    $local  = Resolve-TimeDecision -NetworkUtc $null -SystemUtc $sysUtc -LastKnownUtc $lastKnown -MinYear $minYear
+
+    $syncAgeMin = $null
+    if ($lastSync) { $syncAgeMin = ($sysUtc - $lastSync).TotalMinutes }
+    $cacheFresh = ($null -ne $syncAgeMin) -and ($syncAgeMin -ge 0) -and ($syncAgeMin -lt 30)
+    if ($cacheFresh -and $local.Mode -eq 'OFFLINE_OK') {
+        $local = [pscustomobject]@{ Mode = 'CACHED'; Utc = $local.Utc; Reason = 'Cache reseau recent (<30 min)' }
     }
 
-    # Niveau 1 : reseau (avec cache)
+    if ($local.Mode -ne 'FALLBACK' -and -not $DryRun) {
+        $r = Invoke-PasswordApply -User ([string]$cfg.User) -Target (Get-TargetPassword $local $cfg) -Mode $local.Mode
+        if ($r.Changed) { Write-Log "Mode $($local.Mode) (local, avant reseau): methode $($r.Method), verifie=$($r.Verified)" }
+    }
+
+    # ------------------------------------------------------------
+    # 2. Verification reseau
+    # ------------------------------------------------------------
     $net = $null
-    if (-not $skipNetwork) {
-        $net = Get-NetworkTimeUtc -NtpServers @($cfg.NtpServers)
-        if ($net) {
-            Set-Content -Path $lastSyncPath -Value (Get-Date).ToUniversalTime().ToString('o') -Encoding ASCII
+    $networkTried = $false
+    if (-not $NoNetwork -and ($local.Mode -eq 'FALLBACK' -or -not $cacheFresh)) {
+        $networkTried = $true
+        $net = Get-NetworkTimeUtc -NtpServers @($cfg.NtpServers) -SystemUtc $sysUtc -MinYear $minYear
+        if ($net -and -not $DryRun) {
+            Set-Content -Path $lastSyncPath -Value ([datetime]::UtcNow.ToString('o')) -Encoding ASCII
+            $lastSync = [datetime]::UtcNow
         }
-    } else {
+    } elseif ($cacheFresh) {
         Write-Log 'Sync reseau ignoree (cache recent < 30 min)'
     }
 
-    $sysUtc = (Get-Date).ToUniversalTime()
-    $netUtc = $null
-    if ($net) { $netUtc = $net.Utc }
+    # ------------------------------------------------------------
+    # 3. Decision finale
+    # ------------------------------------------------------------
+    $d = $local
+    if ($net) {
+        # Le temps ecoule pendant les requetes est rattrape : on garde l'heure reseau "maintenant".
+        $netNow = $net.Utc.Add([datetime]::UtcNow - $sysUtc)
+        $d = Resolve-TimeDecision -NetworkUtc $netNow -SystemUtc ([datetime]::UtcNow) -LastKnownUtc $lastKnown -MinYear $minYear
+        $d | Add-Member -NotePropertyName Reason -NotePropertyValue "Heure reseau confirmee ($($net.Confirmed))" -Force
 
-    # Niveaux 2 et 3 : decision
-    $d = Resolve-TimeDecision -NetworkUtc $netUtc -SystemUtc $sysUtc -LastKnownUtc $lastKnown -MinYear ([int]$cfg.MinYear)
-
-    # >>> AJOUT : si on a saute le reseau a cause du cache et que l'horloge
-    #             locale est coherente, on est dans un etat "CACHED".
-    #             Cela evite d'afficher la banniere "Offline" alors qu'on
-    #             est en fait en ligne (fausse alerte UX).
-    if ($skipNetwork -and $d.Mode -eq 'OFFLINE_OK') {
-        $d = [pscustomobject]@{
-            Mode   = 'CACHED'
-            Utc    = $d.Utc
-            Reason = 'Cache reseau recent (<30 min)'
+        # Recalage de l'horloge Windows si ecart important (heure confirmee, donc sure)
+        $drift = ([datetime]::UtcNow - $netNow).TotalSeconds
+        if ([math]::Abs($drift) -gt 120 -and -not $DryRun) {
+            try {
+                Set-Date -Date ([TimeZoneInfo]::ConvertTimeFromUtc($netNow, [TimeZoneInfo]::Local)) | Out-Null
+                Write-Log ("Horloge Windows recalee de {0:N0} s via {1}" -f (-$drift), $net.Source)
+            } catch { Write-Log "Set-Date a echoue: $($_.Exception.Message)" 'WARN' }
         }
     }
 
-    # Mise a l'heure Windows si ecart important et heure reseau fiable
-    if ($d.Mode -eq 'SYNC' -and ([math]::Abs(($sysUtc - $netUtc).TotalSeconds) -gt 120) -and -not $DryRun) {
-        try {
-            Set-Date -Date ([TimeZoneInfo]::ConvertTimeFromUtc($netUtc, [TimeZoneInfo]::Local)) | Out-Null
-            Write-Log "Horloge Windows recalee via $($net.Source)"
-        } catch { Write-Log "Set-Date a echoue: $($_.Exception.Message)" 'WARN' }
-    }
+    $target = Get-TargetPassword $d $cfg
 
-    # Mot de passe cible
-    if ($d.Mode -eq 'FALLBACK') {
-        $target = [string]$cfg.MasterCode
-    } else {
-        $localNow = [TimeZoneInfo]::ConvertTimeFromUtc($d.Utc, [TimeZoneInfo]::Local)
-        $target   = Get-RollingPassword -LocalDate $localNow -Format ([string]$cfg.Format) -Prefix ([string]$cfg.Prefix)
-    }
-
-    # Banniere (Niveau 4) : aucune banniere en mode SYNC ou CACHED.
+    # Banniere : jamais en SYNC / CACHED. Hors ligne, seulement si l'heure n'a pas ete
+    # confirmee par le reseau depuis plus de 24 h (sinon c'est juste une coupure Wi-Fi).
     $banner = $null
     if ([bool]$cfg.Banner) {
-        switch ($d.Mode) {
-            'FALLBACK'   { $banner = 'CMOS error: fallback mode active.' }
-            'OFFLINE_OK' { $banner = 'Offline: date not verified by the network.' }
-            default      { $banner = $null }   # SYNC, CACHED
+        if ($d.Mode -eq 'FALLBACK') {
+            $banner = 'Clock error (CMOS?) and no network: use the MasterCode.'
+        } elseif ($d.Mode -eq 'OFFLINE_OK') {
+            $neverOrOld = ($null -eq $lastSync) -or (([datetime]::UtcNow - $lastSync).TotalHours -gt 24)
+            if ($neverOrOld) {
+                $since = if ($lastSync) { $lastSync.ToLocalTime().ToString('yyyy-MM-dd HH:mm') } else { 'never' }
+                $banner = "Offline: date not verified by the network since $since."
+            }
         }
     }
+
     if ($DryRun) {
         [pscustomobject]@{
-            Mode            = $d.Mode
-            Reason          = $d.Reason
-            Source          = $(if ($net) { $net.Source } elseif ($skipNetwork) { 'cache' } else { 'aucune' })
-            TargetPassword  = $target
-            Banniere        = $banner
+            Mode           = $d.Mode
+            Reason         = $d.Reason
+            Source         = $(if ($net) { $net.Source } elseif ($cacheFresh -and -not $networkTried) { 'cache' } else { 'aucune' })
+            TargetPassword = $target
+            Banniere       = $banner
         }
         return
     }
 
     # Journal du dernier instant valide (jamais ecrit en mode FALLBACK)
-    if ($d.Mode -ne 'FALLBACK') {
-        if ($d.Mode -eq 'SYNC' -or $null -eq $lastKnown -or $d.Utc -gt $lastKnown) {
-            Set-Content -Path $lastPath -Value $d.Utc.ToString('o') -Encoding ASCII
-        }
+    if ($d.Mode -eq 'SYNC' -or ($d.Mode -ne 'FALLBACK' -and ($null -eq $lastKnown -or $d.Utc -gt $lastKnown))) {
+        Set-Content -Path $lastPath -Value $d.Utc.ToString('o') -Encoding ASCII
     }
 
-    # Application du mot de passe
-    $state = Read-State
-    if ($state -and ($state.User -eq $cfg.User) -and ($state.Password -eq $target)) {
-        Write-Log "Mode $($d.Mode): mot de passe deja a jour"
+    $r = Invoke-PasswordApply -User ([string]$cfg.User) -Target $target -Mode $d.Mode
+    if ($r.Changed) {
+        $lvl = if ($r.Verified -eq $false) { 'ERROR' } else { 'INFO' }
+        Write-Log "Mode $($d.Mode) ($($d.Reason)), methode $($r.Method), verifie=$($r.Verified)" $lvl
     } else {
-        $old = $null
-        if ($state -and ($state.User -eq $cfg.User)) { $old = [string]$state.Password }
-        $how = Set-AccountPassword -User $cfg.User -New $target -Old $old
-        $ok  = Test-LocalCredential -User $cfg.User -Password $target
-        if (-not $ok -and $how -eq 'CHANGE') {
-            Write-Log 'Verification KO apres ChangePassword, reinitialisation' 'WARN'
-            $how = Set-AccountPassword -User $cfg.User -New $target -Old $null
-            $ok  = Test-LocalCredential -User $cfg.User -Password $target
-        }
-        Save-State @{ User = [string]$cfg.User; Password = $target; Mode = $d.Mode; Updated = (Get-Date).ToString('o') }
-        $lvl = if ($ok) { 'INFO' } else { 'WARN' }
-        Write-Log "Mode $($d.Mode) ($($d.Reason)), methode $how, verifie=$ok" $lvl
+        Write-Log "Mode $($d.Mode): mot de passe deja a jour"
     }
 
     Set-LogonBanner -Text $banner

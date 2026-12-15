@@ -122,9 +122,9 @@ try {
     Write-Host ''
     Write-Host '  This will :' -ForegroundColor White
     Write-Host '    - remove the scheduled task' -ForegroundColor Gray
-    Write-Host '    - restore the original security policy' -ForegroundColor Gray
     Write-Host '    - clear the logon banner' -ForegroundColor Gray
     Write-Host "    - handle the rolling account ($($cfg.User))" -ForegroundColor Gray
+    Write-Host '    - restore the original security policy' -ForegroundColor Gray
     Write-Host ''
     $confirm = Read-Host 'Proceed with uninstall? (Y/N)'
     if ($confirm -notmatch '^(y|yes|o|oui)$') {
@@ -135,23 +135,9 @@ try {
     # ------------------------------------------------------------
     # 2. Stop the task
     # ------------------------------------------------------------
+    Stop-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'win-roll-lock' -Confirm:$false -ErrorAction SilentlyContinue
     Write-Host 'Scheduled task removed.'
-
-    # ------------------------------------------------------------
-    # 3. Original security policy
-    # ------------------------------------------------------------
-    $polPath = Get-WRLPath 'policy_original.json'
-    if (Test-Path $polPath) {
-        $o = Get-Content $polPath -Raw | ConvertFrom-Json
-        $h = @{}
-        $o.PSObject.Properties | ForEach-Object { $h[$_.Name] = [int]$_.Value }
-        Set-SecPolicyValues $h
-        Write-Host 'Security policy restored.'
-    } else {
-        Set-SecPolicyValues @{ MaximumPasswordAge = 42 }
-        Write-Host 'No backup found: expiration reset to 42 days.'
-    }
 
     # ------------------------------------------------------------
     # 4. Banner
@@ -243,7 +229,23 @@ try {
     }
 
     # ------------------------------------------------------------
-    # 7. Files
+    # 7. Original security policy (AFTER the fixed password: restoring
+    #    complexity / minimum length first made a short password like 1234 fail)
+    # ------------------------------------------------------------
+    $polPath = Get-WRLPath 'policy_original.json'
+    if (Test-Path $polPath) {
+        $o = Get-Content $polPath -Raw | ConvertFrom-Json
+        $h = @{}
+        $o.PSObject.Properties | ForEach-Object { $h[$_.Name] = [int]$_.Value }
+        Set-SecPolicyValues $h
+        Write-Host 'Security policy restored.'
+    } else {
+        Set-SecPolicyValues @{ MaximumPasswordAge = 42 }
+        Write-Host 'No backup found: expiration reset to 42 days.'
+    }
+
+    # ------------------------------------------------------------
+    # 8. Files
     # ------------------------------------------------------------
     if (-not $KeepFiles) {
         Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue

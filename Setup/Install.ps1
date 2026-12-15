@@ -94,6 +94,11 @@ if (-not $repo) {
 
 Set-WRLRoot $Root
 
+# Installation deja presente ? (reinstallation par-dessus). Dans ce cas, une annulation ne doit
+# PAS supprimer le dossier (la tache planifiee tourne encore et en a besoin), et la sauvegarde de
+# la strategie d'origine ne doit pas etre ecrasee par la strategie deja modifiee.
+$priorInstall = Test-Path (Join-Path $Root 'config.json')
+
 # Detecte la convention de date locale pour proposer le bon format de rolling.
 # Retourne 'ddMM' (jour d'abord, majorite du monde) ou 'MMdd' (mois d'abord, US).
 function Get-DefaultDateFormat {
@@ -379,8 +384,7 @@ try {
 
     while ($true) {
         $adminCandidates = @()
-        foreach ($m in (Get-LocalGroupMember -SID 'S-1-5-32-544')) {
-            $n = ($m.Name -split '\\')[-1]
+        foreach ($n in (Get-LocalAdminNames)) {
             $u = Get-LocalUser -Name $n -ErrorAction SilentlyContinue
             if ($u -and $u.Enabled -and $u.PrincipalSource -eq 'Local' -and
                 $u.Name -ne $User) {
@@ -470,7 +474,9 @@ try {
         $rn = $adminCandidates[$idx - 1].Name
 
         # Spinner : tourne jusqu'a ce que Test-AccountHasPassword retourne
-        $hasPwd = [bool](Invoke-WithSpinner -Message 'Checking password' -Arguments @($rn, $env:COMPUTERNAME) -ScriptBlock {
+        # $null (timeout du spinner) = inconnu : on suppose qu'il y a un mot de passe et on le demande.
+        # Avant, [bool]$null donnait "pas de mot de passe" a tort.
+        $hasPwdRaw = (Invoke-WithSpinner -Message 'Checking password' -Arguments @($rn, $env:COMPUTERNAME) -ScriptBlock {
             param($name, $computer)
             try {
                 Add-Type -AssemblyName System.DirectoryServices.AccountManagement -ErrorAction SilentlyContinue
@@ -483,9 +489,10 @@ try {
                     return [bool]($lu -and $lu.PasswordRequired)
                 }
             } catch {
-                return $false
+                return $null
             }
         })
+        $hasPwd = ($hasPwdRaw -ne $false)
 
         Write-Host ''
         Write-Host "Recovery account: '$rn'" -ForegroundColor Cyan
@@ -623,7 +630,10 @@ try {
 
     # On detecte d'abord si le compte a un mot de passe, pour eviter de demander
     # quelque chose d'inutile (et eviter le message trompeur "Leave empty...").
-    $targetHasPwd = [bool](Invoke-WithSpinner -Message 'Checking password' -Arguments @($User, $env:COMPUTERNAME) -ScriptBlock {
+    # Meme regle : un resultat inconnu (timeout) ne doit pas faire croire a un compte sans mot de passe,
+    # sinon le 1er passage fait une reinitialisation admin et detruit les cles DPAPI du compte
+    # (mots de passe enregistres du navigateur, Gestionnaire d'identification...).
+    $targetHasPwdRaw = (Invoke-WithSpinner -Message 'Checking password' -Arguments @($User, $env:COMPUTERNAME) -ScriptBlock {
         param($name, $computer)
         try {
             Add-Type -AssemblyName System.DirectoryServices.AccountManagement -ErrorAction SilentlyContinue
@@ -636,9 +646,10 @@ try {
                 return [bool]($lu -and $lu.PasswordRequired)
             }
         } catch {
-            return $false
+            return $null
         }
     })
+    $targetHasPwd = ($targetHasPwdRaw -ne $false)
 
     $cur = ''
 
@@ -820,8 +831,13 @@ try {
             }
         }
 
-        # Delete the install folder (config.json, src, state, etc.)
-        if (Test-Path $Root) {
+        # Delete the install folder (config.json, src, state, etc.) - only if it's a fresh install.
+        # On a re-install the scheduled task still relies on it: wiping it would leave the account
+        # stuck on its current password with no state to recover from.
+        if ($priorInstall) {
+            Write-Host "  Existing installation kept in $Root (config.json from this run was already rewritten:" -ForegroundColor Yellow
+            Write-Host "  run Install again to fix it, or Uninstall to remove everything)." -ForegroundColor Yellow
+        } elseif (Test-Path $Root) {
             Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
             Write-Host "  Folder $Root removed." -ForegroundColor Green
         }
@@ -837,8 +853,14 @@ try {
     # ------------------------------------------------------------
     Write-Host ''
     Write-Host '7/9 Local security policy' -ForegroundColor Cyan
-    $orig = Get-SecPolicyValues
-    $orig | ConvertTo-Json | Set-Content (Join-Path $Root 'policy_original.json') -Encoding UTF8
+    $polBackup = Join-Path $Root 'policy_original.json'
+    if (Test-Path $polBackup) {
+        # Re-install: the current policy is already the relaxed one, keep the TRUE original.
+        Write-Host '   Existing policy backup kept (re-install).' -ForegroundColor Gray
+    } else {
+        $orig = Get-SecPolicyValues
+        $orig | ConvertTo-Json | Set-Content $polBackup -Encoding UTF8
+    }
     Set-RollingPolicy
 
     # ------------------------------------------------------------
@@ -855,11 +877,15 @@ try {
     $q2raw = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Power''] and EventID=107]]</Select></Query></QueryList>'
     $q3raw = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[EventID=10000]]</Select></Query></QueryList>'
     $q4raw = '<QueryList><Query Id="0" Path="Microsoft-Windows-WLAN-AutoConfig/Operational"><Select Path="Microsoft-Windows-WLAN-AutoConfig/Operational">*[System[EventID=8001]]</Select></Query></QueryList>'
-    
+
+    # The WLAN channel doesn't exist on machines without Wi-Fi: subscribing to it would make
+    # Register-ScheduledTask fail ("The specified query is invalid").
+    $hasWlanLog = [bool](Get-WinEvent -ListLog 'Microsoft-Windows-WLAN-AutoConfig/Operational' -ErrorAction SilentlyContinue)
     $q1 = [System.Security.SecurityElement]::Escape($q1raw)
     $q2 = [System.Security.SecurityElement]::Escape($q2raw)
     $q3 = [System.Security.SecurityElement]::Escape($q3raw)
     $q4 = [System.Security.SecurityElement]::Escape($q4raw)
+    $wlanTrigger = if ($hasWlanLog) { "    <EventTrigger><Enabled>true</Enabled><Delay>PT5S</Delay><Subscription>$q4</Subscription></EventTrigger>" } else { '' }
 
     $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -868,7 +894,8 @@ try {
   <Triggers>
     <BootTrigger><Enabled>true</Enabled></BootTrigger>
 
-    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionLock</StateChange></SessionStateChangeTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>ConsoleDisconnect</StateChange></SessionStateChangeTrigger>
 
     <LogonTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></LogonTrigger>
 
@@ -883,10 +910,10 @@ try {
       </Repetition>
     </CalendarTrigger>
 
-    <EventTrigger><Enabled>true</Enabled><Delay>PT5S</Delay><Subscription>$q1</Subscription></EventTrigger>
-    <EventTrigger><Enabled>true</Enabled><Delay>PT5S</Delay><Subscription>$q2</Subscription></EventTrigger>
+    <EventTrigger><Enabled>true</Enabled><Subscription>$q1</Subscription></EventTrigger>
+    <EventTrigger><Enabled>true</Enabled><Subscription>$q2</Subscription></EventTrigger>
     <EventTrigger><Enabled>true</Enabled><Delay>PT10S</Delay><Subscription>$q3</Subscription></EventTrigger>
-    <EventTrigger><Enabled>true</Enabled><Delay>PT5S</Delay><Subscription>$q4</Subscription></EventTrigger>
+$wlanTrigger
   </Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
@@ -909,7 +936,12 @@ try {
     Write-Host ''
     Write-Host '9/9 First run' -ForegroundColor Cyan
     & $ps -NoProfile -ExecutionPolicy Bypass -File $scr
-    Get-Content (Join-Path $Root 'log.txt') -Tail 5
+    $firstRunCode = $LASTEXITCODE
+    $logPath = Join-Path $Root 'log.txt'
+    if (Test-Path $logPath) { Get-Content $logPath -Tail 5 }
+    if ($firstRunCode -ne 0) {
+        Write-Host "First run returned code $firstRunCode : check $logPath before locking the session." -ForegroundColor Red
+    }
     Write-Host "Done. Recovery account: $($rescue.Name). Test with Win+L before rebooting." -ForegroundColor Green
     Wait-BeforeExit 0
 }
