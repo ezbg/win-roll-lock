@@ -15,7 +15,7 @@ jobs:
         shell: pwsh
         run: |
           Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
-          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error
+          $r = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error -Settings ./PSScriptAnalyzerSettings.psd1
           $r | Format-Table -AutoSize
           if ($r) { exit 1 }
 
