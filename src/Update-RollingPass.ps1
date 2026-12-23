@@ -24,7 +24,7 @@ function Read-UtcFile {
     param([string]$Path)
     if (-not (Test-Path $Path)) { return $null }
     try {
-        $raw = (Get-Content $Path -Raw).Trim()
+        $raw = (Get-Content $Path -Raw -Encoding UTF8).Trim()
         return [datetime]::Parse($raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     } catch {
         Write-Log "$(Split-Path $Path -Leaf) illisible: $($_.Exception.Message)" 'WARN'
@@ -47,7 +47,7 @@ try {
         if (-not $lock) { Write-Log 'Verrou non obtenu, abandon' 'WARN'; exit 2 }
     }
 
-    $cfg     = Get-Content (Get-WRLPath 'config.json') -Raw | ConvertFrom-Json
+    $cfg     = Get-Content (Get-WRLPath 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $minYear = [int]$cfg.MinYear
     $lastPath     = Get-WRLPath 'last_known_time.txt'
     $lastSyncPath = Get-WRLPath 'last_sync.txt'

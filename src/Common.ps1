@@ -78,48 +78,170 @@ function Test-WRLSddl {
     return $true
 }
 
-$script:WRLNames = @('config.json', 'state.dat', 'last_known_time.txt', 'last_sync.txt', 'created_accounts.json',
-    'policy_original.json', 'log.txt', 'log.txt.old', 'run.lock', 'src', 'staging')
-
-# Cree (ou controle) le dossier d'installation AVANT d'y ecrire quoi que ce soit. SYSTEM execute les
-# scripts de ce dossier : un utilisateur standard ne doit jamais pouvoir y ecrire, or C:\ProgramData
-# laisse tout le monde creer des dossiers et des fichiers. Avant, les droits n'etaient poses qu'apres
-# la copie, et un dossier prepare a l'avance par un autre compte restait sa propriete.
-function Initialize-WRLFolder {
-    param([Parameter(Mandatory)][string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        $item = Get-Item -LiteralPath $Path -Force
-        if (-not $item.PSIsContainer) { throw "$Path exists and is not a folder." }
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link to another folder: refused. Delete it, then run the installer again." }
-        $foreign = @(Get-ChildItem -LiteralPath $Path -Force | Where-Object { $script:WRLNames -notcontains ($_.Name -replace '\.tmp$', '') })
-        if ($foreign.Count -gt 0) { throw "$Path contains files that do not belong to win-roll-lock ($($foreign[0].Name)). Nothing was changed." }
-        if (-not (Test-WRLSddl -Sddl (Get-Acl -LiteralPath $Path).Sddl -AllowedOwnerSid (Get-WRLCurrentSid))) {
-            $aside = '{0}.untrusted-{1}' -f $Path, (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
-            Move-Item -LiteralPath $Path -Destination $aside
-            Write-Host "  Folder with unsafe permissions moved to $aside (not reused)." -ForegroundColor Yellow
-        }
+# SID des comptes du groupe Administrateurs, plus celui du compte eleve qui execute le script.
+function Get-WRLAdminSids {
+    $sids = @(Get-WRLCurrentSid)
+    try { $sids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) }
+    catch {
+        # Meme panne que dans Get-LocalAdminNames (SID orphelin dans le groupe) : un nom suffit a retrouver le SID.
+        # Au pire on ne connait que le compte courant : le dossier est juge plus severement, jamais moins.
+        try {
+            foreach ($n in (Get-LocalAdminNames)) {
+                $u = Get-LocalUser -Name $n -ErrorAction SilentlyContinue
+                if ($u) { $sids += $u.SID.Value }
+            }
+        } catch { Write-Log "Liste des administrateurs illisible: $($_.Exception.Message)" 'WARN' }
     }
-    New-WRLSecureFolder -Path $Path
+    return @($sids | Where-Object { $_ } | Select-Object -Unique)
 }
+
+# Droits d'une ACE (forme SDDL) qui permettent de modifier, supprimer ou reprendre le controle.
+function Test-WRLWriteRights {
+    param([string]$Rights)
+    if ($Rights -match '^0x') { return (([Convert]::ToInt64($Rights, 16) -band 0x500D0156) -ne 0) }
+    foreach ($m in [regex]::Matches($Rights, '..')) {
+        if ($m.Value -notin @('FR', 'FX', 'GR', 'GX', 'RC', 'CC', 'SW', 'WP', 'LO')) { return $true }
+    }
+    return $false
+}
+
+# 'ok'     : seuls SYSTEM et Administrateurs, heritage coupe.
+# 'repair' : aucun compte standard n'a jamais pu y ecrire. Cas courant : "Continuer" dans l'Explorateur
+#            pour lire log.txt ajoute le compte de l'utilisateur (admin) aux droits du dossier.
+# 'unsafe' : un compte non administrateur est proprietaire ou peut ecrire.
+function Get-WRLFolderTrust {
+    param([Parameter(Mandatory)][string]$Sddl, [string[]]$AdminSids = @())
+    if (Test-WRLSddl -Sddl $Sddl) { return 'ok' }
+    if ($Sddl -cnotmatch '^O:(?<owner>[A-Z]{2}|S-1-[0-9-]+)(G:[^:]*?)?D:(?<flags>[A-Z]*)(?<aces>(\([^)]*\))+)') { return 'unsafe' }
+    $trusted = @('BA', 'SY', 'LA', 'S-1-5-32-544', 'S-1-5-18') + $AdminSids
+    $aces = $Matches['aces']
+    if ($trusted -notcontains $Matches['owner']) { return 'unsafe' }
+    foreach ($m in [regex]::Matches($aces, '\(([^)]*)\)')) {
+        $f = $m.Groups[1].Value.Split(';')
+        if ($f[0] -eq 'D' -or $trusted -contains $f[5]) { continue }
+        if (Test-WRLWriteRights $f[2]) { return 'unsafe' }
+    }
+    return 'repair'
+}
+
+$script:WRLNames = @('config.json', 'config.removed.json', 'state.dat', 'last_known_time.txt', 'last_sync.txt',
+    'created_accounts.json', 'policy_original.json', 'log.txt', 'log.txt.old', 'run.lock', 'src', 'staging')
 
 function Get-WRLCurrentSid { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 
+# Prepare le dossier d'installation AVANT d'y ecrire quoi que ce soit : SYSTEM execute les scripts qu'il
+# contient, et C:\ProgramData laisse tout le monde creer des dossiers. Rien n'est deplace ici : l'utilisateur
+# peut encore annuler. Retourne le dossier de travail, et s'il s'agit deja du dossier definitif.
+function Resolve-WRLFolder {
+    param([Parameter(Mandatory)][string]$Path)
+    Restore-WRLLeftover -Path $Path
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-WRLSecureFolder -Path $Path
+        return [pscustomobject]@{ Work = $Path; Trusted = $true }
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer) { throw "$Path exists and is not a folder." }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link to another folder: refused. Delete it, then run the installer again." }
+    $foreign = @(Get-ChildItem -LiteralPath $Path -Force | Where-Object { $script:WRLNames -notcontains ($_.Name -replace '\.tmp$', '') })
+    if ($foreign.Count -gt 0) { throw "$Path contains files that do not belong to win-roll-lock ($($foreign[0].Name)). Nothing was changed." }
+
+    $trust = Get-WRLFolderTrust -Sddl (Get-Acl -LiteralPath $Path).Sddl -AdminSids (Get-WRLAdminSids)
+    if ($trust -eq 'unsafe') {
+        $new = '{0}.new-{1}' -f $Path, [guid]::NewGuid().ToString('N')
+        New-WRLSecureFolder -Path $new
+        Write-Host "  $Path can be modified by a standard account. It will be replaced once you confirm." -ForegroundColor Yellow
+        return [pscustomobject]@{ Work = $new; Trusted = $false }
+    }
+    Set-WRLFolderRights -Path $Path
+    if ($trust -eq 'repair') { Write-Host "  Permissions of $Path put back to SYSTEM and Administrators only." -ForegroundColor Yellow }
+    return [pscustomobject]@{ Work = $Path; Trusted = $true }
+}
+
+# Installation coupee entre les deux renommages d'un remplacement : le nouveau dossier est complet, il ne
+# lui manque que son nom.
+function Restore-WRLLeftover {
+    param([Parameter(Mandatory)][string]$Path)
+    $left = @(Get-ChildItem -LiteralPath (Split-Path $Path -Parent) -Directory -Filter "$(Split-Path $Path -Leaf).new-*" -ErrorAction SilentlyContinue |
+        Where-Object { (Test-WRLSddl -Sddl (Get-Acl -LiteralPath $_.FullName).Sddl) } |
+        Sort-Object LastWriteTime -Descending)
+    if (Test-Path -LiteralPath $Path) {
+        # Replacement stopped before the renaming: the folder in place is still the good one.
+        foreach ($l in $left) { Remove-Item -LiteralPath $l.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    $left = @($left | Where-Object { Test-Path (Join-Path $_.FullName 'config.json') })
+    if ($left.Count -gt 0) {
+        Publish-WRLFolder -From $left[0].FullName -To $Path
+        Write-Host '  Interrupted installation found: its folder was put back in place.' -ForegroundColor Yellow
+    }
+}
+
+# Renomme vers le nom definitif. Directory.Move echoue si la cible existe : un dossier recree entre-temps
+# par un autre compte n'est jamais adopte.
+function Publish-WRLFolder {
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To)
+    try { [IO.Directory]::Move($From, $To) }
+    catch { throw "Could not create $To ($($_.Exception.Message)). Another program or account may have created it: delete it, then run the installer again." }
+}
+
+# Cree le dossier sous un nom imprevisible, le protege, puis seulement lui donne son nom.
 function New-WRLSecureFolder {
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        # Droits poses a la creation : aucune fenetre pendant laquelle le dossier est ouvert a tous.
-        $sec = New-Object System.Security.AccessControl.DirectorySecurity
-        $sec.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [Security.AccessControl.AccessControlSections]::Access)
-        [void][IO.Directory]::CreateDirectory($Path, $sec)
+    $tmp = '{0}.new-{1}' -f $Path, [guid]::NewGuid().ToString('N')
+    New-WRLProtectedDirectory -Path $tmp
+    try {
+        Set-WRLFolderRights -Path $tmp
+        Publish-WRLFolder -From $tmp -To $Path
+    } catch {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        throw
     }
-    # Le proprietaire devient le groupe Administrateurs (un compte proprietaire pourrait se redonner les
-    # droits sans elevation), et le contenu existant n'a plus que les droits herites du dossier.
+}
+
+# Droits poses a la creation : aucune fenetre pendant laquelle le dossier est ouvert a tous.
+function New-WRLProtectedDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [Security.AccessControl.AccessControlSections]::Access)
+    [void][IO.Directory]::CreateDirectory($Path, $sec)
+}
+
+# Le proprietaire devient le groupe Administrateurs (un compte proprietaire pourrait se redonner les droits
+# sans elevation), les ACE explicites en trop disparaissent, et le contenu n'a plus que les droits herites.
+function Set-WRLFolderRights {
+    param([Parameter(Mandatory)][string]$Path)
     & icacls $Path /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
     if (@(Get-ChildItem -LiteralPath $Path -Force).Count -gt 0) { & icacls (Join-Path $Path '*') /reset /T /C /Q | Out-Null }
     & icacls $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+    # /grant:r ne remplace que les ACE des SID nommes : on retire celles des autres une par une.
+    foreach ($m in [regex]::Matches((Get-Acl -LiteralPath $Path).Sddl, '\([^;]*;[^;]*;[^;]*;[^;]*;[^;]*;(S-1-[0-9-]+|[A-Z]{2})\)')) {
+        $sid = $m.Groups[1].Value
+        if ($sid -in @('BA', 'SY')) { continue }
+        if ($sid -notmatch '^S-1-') { $sid = (New-Object Security.Principal.SecurityIdentifier($sid)).Value }
+        & icacls $Path /remove "*$sid" /Q | Out-Null
+    }
     if (-not (Test-WRLSddl -Sddl (Get-Acl -LiteralPath $Path).Sddl)) {
         throw "Could not restrict $Path to SYSTEM and Administrators. The scheduled task runs scripts from it as SYSTEM: installation stopped."
     }
+}
+
+# Strategie d'origine sauvegardee, ou $null si le fichier est absent, abime ou contient des valeurs impossibles.
+function Read-WRLPolicyBackup {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $max = @{ MinimumPasswordAge = 998; MaximumPasswordAge = 999; MinimumPasswordLength = 128; PasswordComplexity = 1; PasswordHistorySize = 24 }
+    $h = @{}
+    try {
+        $o = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $o.PSObject.Properties) {
+            $v = [int]$p.Value
+            $min = if ($p.Name -eq 'MaximumPasswordAge') { -1 } else { 0 }
+            if (-not $max.ContainsKey($p.Name) -or $v -lt $min -or $v -gt $max[$p.Name]) { return $null }
+            $h[$p.Name] = $v
+        }
+    } catch { return $null }
+    if ($h.Count -eq 0) { return $null }
+    return $h
 }
 
 # Lit un tableau JSON. Sous PowerShell 5.1, ConvertFrom-Json emet le tableau en UN seul objet :
@@ -127,7 +249,7 @@ function New-WRLSecureFolder {
 function Read-WRLList {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
-    try { $v = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch { return }
+    try { $v = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return }
     foreach ($e in $v) { if ($e) { [string]$e } }
 }
 
@@ -137,22 +259,64 @@ function Write-WRLList {
     Write-WRLFile -Path $Path -Bytes ([Text.Encoding]::UTF8.GetBytes($json))
 }
 
-# Met la tache planifiee en pause et attend la fin du passage en cours. Stop-ScheduledTask pouvait tuer
-# le script entre le changement de mot de passe et la sauvegarde de l'etat.
-function Suspend-WRLTask {
-    param([int]$TimeoutSec = 120)
-    $t = Get-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue
-    if (-not $t) { return $false }
-    $t | Disable-ScheduledTask | Out-Null
+function Test-WRLRunning {
+    [bool](Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*Update-RollingPass.ps1*' })
+}
+
+# Bloque les passages de la tache pendant une mise a jour ou une desinstallation. La tache n'est JAMAIS
+# desactivee : une fenetre fermee au mauvais moment la laissait desactivee, donc un code fige. Ici Windows
+# libere tout a la mort du processus.
+# Deux verrous : run.lock (cette version) et le mutex Global\win-roll-lock (versions precedentes).
+function Enter-WRLExclusive {
+    param([switch]$Untrusted, [int]$TimeoutMs = 120000)
+    $busy  = 'The scheduled task or another win-roll-lock window is still running. Try again in a minute.'
+    $mutex = $null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        $i = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like '*Update-RollingPass.ps1*' }
-        if (-not $i) { return $true }
-        Start-Sleep -Milliseconds 500
+    while (-not $mutex) {
+        $m = $null
+        try {
+            $m = New-Object System.Threading.Mutex($false, 'Global\win-roll-lock')
+            if ($m.WaitOne(500)) { $mutex = $m }
+        }
+        catch {
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            # Abandonne = instance precedente tuee, le mutex est a nous. Acces refuse = cree par un autre compte.
+            if ($e -is [System.Threading.AbandonedMutexException]) { $mutex = $m } else { Start-Sleep -Milliseconds 300 }
+        }
+        if ($mutex) { break }
+        if ($m) { $m.Dispose() }
+        # Tenu alors qu'aucun passage ne tourne : un autre programme l'occupe, il ne protege plus rien.
+        if ($sw.ElapsedMilliseconds -gt 3000 -and -not (Test-WRLRunning)) { break }
+        if ($sw.ElapsedMilliseconds -gt $TimeoutMs) { throw $busy }
     }
-    Write-Log 'Un passage est toujours en cours apres le delai' 'WARN'
-    return $true
+    $file = $null
+    if (Test-Path -LiteralPath $script:WRLRoot) {
+        $file = Enter-WRLLock -TimeoutMs $(if ($Untrusted) { 5000 } else { $TimeoutMs })
+        if (-not $file -and (-not $Untrusted -or (Test-WRLRunning))) {
+            if ($mutex) { $mutex.ReleaseMutex(); $mutex.Dispose() }
+            throw $busy
+        }
+    }
+    return [pscustomobject]@{ Mutex = $mutex; File = $file }
+}
+
+function Exit-WRLExclusive {
+    param($Held, [switch]$FileOnly)
+    if (-not $Held) { return }
+    if ($Held.File) { $Held.File.Dispose(); $Held.File = $null }
+    if ($Held.Mutex -and -not $FileOnly) { $Held.Mutex.ReleaseMutex(); $Held.Mutex.Dispose(); $Held.Mutex = $null }
+}
+
+# Copie les scripts un par un, chacun d'un seul coup, Update-RollingPass.ps1 en dernier : coupee n'importe ou,
+# la copie laisse un ensemble qui fonctionne (l'ancien script avec les nouvelles fonctions).
+function Copy-WRLScripts {
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To)
+    if (-not (Test-Path -LiteralPath $To)) { [void](New-Item -ItemType Directory -Path $To) }
+    foreach ($f in (Get-ChildItem -LiteralPath $From -Filter *.ps1 | Sort-Object { $_.Name -eq 'Update-RollingPass.ps1' })) {
+        Write-WRLFile -Path (Join-Path $To $f.Name) -Bytes ([IO.File]::ReadAllBytes($f.FullName))
+    }
 }
 
 # Etat chiffre (DPAPI machine) : dernier mot de passe applique, necessaire pour
@@ -167,7 +331,8 @@ function Save-State {
 }
 
 function Read-State {
-    $p = Get-WRLPath 'state.dat'
+    param([string]$Path = (Get-WRLPath 'state.dat'))
+    $p = $Path
     if (-not (Test-Path $p)) { return $null }
     try {
         Add-Type -AssemblyName System.Security
@@ -291,7 +456,13 @@ function Set-AccountPassword {
 # cours d'application si le passage precedent a ete coupe (arret du PC, tache tuee).
 function Get-KnownPasswords {
     param($State, [Parameter(Mandatory)][string]$User)
-    if (-not $State -or $State.User -ne $User) { return }
+    if (-not $State) { return }
+    if ($State.User -ne $User) {
+        # Changement de compte coupe avant l'ecriture de la config : la tache s'occupe encore de l'ancien.
+        $prev = $State.PSObject.Properties['Previous']
+        if ($prev -and $prev.Value -and $prev.Value.User -eq $User -and $prev.Value.Password) { [string]$prev.Value.Password }
+        return
+    }
     foreach ($n in 'Password', 'Pending') {
         if ($State.PSObject.Properties[$n] -and $State.$n) { [string]$State.$n }
     }

@@ -100,7 +100,7 @@ The script will:
 
 1. Ask for confirmation, then whether to delete the accounts it created (never the last enabled administrator)
 2. Ask for a fixed password (if the account stays) and apply it
-3. Remove the scheduled task, only once the fixed password is in place
+3. Remove the scheduled task, only once the fixed password is in place (until then the task stays active, so the daily code remains valid if the window is closed)
 4. Restore the original security policy (from the backup made at install), *after* the fixed password so a short one is still accepted
 5. Delete the accounts you agreed to delete, then its files
 
@@ -167,7 +167,9 @@ A network cache (`last_sync.txt`) limits NTP queries to once every 30 minutes, s
 
 ## 🗂️ What gets created
 
-Everything lives in `C:\ProgramData\win-roll-lock\`. Only SYSTEM and administrators can open it, from its creation: the task runs these scripts as SYSTEM. A folder with other permissions found at this place is moved aside, never reused.
+Everything lives in `C:\ProgramData\win-roll-lock\`. Only SYSTEM and administrators can open it, from its creation: the task runs these scripts as SYSTEM. If a standard account can modify that folder, the installer replaces it once you confirm; no script from it is reused.
+
+> 💡 To read `log.txt`, use an administrator PowerShell rather than *Continue* in Explorer: Explorer adds your own account to the permissions of the folder. Running `Install.cmd` again puts them back.
 
 | File | Purpose |
 |---|---|
@@ -202,7 +204,7 @@ The whole scripts are also run against a **simulated Windows** with PowerShell 7
 pwsh tests/Run-Tests.ps1
 ```
 
-It covers a normal install, an interruption at each step, a cancelled re-install, an interrupted uninstall, a locked account and a wrong clock. It touches nothing on the machine, and does not cover the real Windows APIs (permissions, account changes, Task Scheduler): test those in a VM.
+It covers a normal install, an interruption at each step, a cancelled re-install, an interrupted uninstall, a locked account and a wrong clock. `-EveryStep` also stops the scripts dead at every single write, then checks that the task still applies the right code and that running the script again finishes the job. It touches nothing on the machine, and does not cover the real Windows APIs (permissions, account changes, Task Scheduler): test those in a VM.
 
 ---
 

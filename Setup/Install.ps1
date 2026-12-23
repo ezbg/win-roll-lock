@@ -123,8 +123,7 @@ if ($Format -and $Format -cnotmatch '^(dd|MM|yyyy|yy)+$') {
 # Installation deja presente ? (reinstallation par-dessus). Dans ce cas, une annulation ne doit
 # PAS supprimer le dossier (la tache planifiee tourne encore et en a besoin), et la sauvegarde de
 # la strategie d'origine ne doit pas etre ecrasee par la strategie deja modifiee.
-$priorInstall = [bool](Get-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue) -or
-    (Test-Path (Join-Path $Root 'state.dat')) -or (Test-Path (Join-Path $Root 'policy_original.json'))
+$priorInstall = $false   # computed once the folder has been checked
 
 # Detecte la convention de date locale pour proposer le bon format de rolling.
 # Retourne 'ddMM' (jour d'abord, majorite du monde) ou 'MMdd' (mois d'abord, US).
@@ -253,13 +252,13 @@ $createdNow = New-Object System.Collections.ArrayList
 function Add-CreatedAccount {
     param([Parameter(Mandatory)][string]$Name)
     [void]$createdNow.Add($Name)
-    $path = Join-Path $Root 'created_accounts.json'
+    $path = Join-Path $work 'created_accounts.json'
     $list = @(Read-WRLList $path)
     if ($list -notcontains $Name) { Write-WRLList -Path $path -Items ($list + $Name) }
 }
 
 function Remove-AccountsCreatedNow {
-    $path = Join-Path $Root 'created_accounts.json'
+    $path = Join-Path $work 'created_accounts.json'
     foreach ($name in @($createdNow)) {
         if ($name -eq $env:USERNAME) {
             Write-Host "  Skipping '$name' (current session)." -ForegroundColor Yellow
@@ -294,16 +293,28 @@ function Write-RecoveryHelp {
     }
 }
 
+# '$work' is where this run writes: the install folder itself, or a new protected folder that replaces it
+# after your confirmation when a standard account can modify the current one.
+$work           = $Root
+$trusted        = $true
+$undo           = $null
+$folder         = $null
+
 # What must be undone if the installation fails: nothing before these are set.
 $rescue         = $null
-$lock           = $null
+$held           = $null
 $policyTouched  = $false
-$taskSuspended  = $false
 $taskRegistered = $false
 
 try {
     # First of all: nothing is written in the folder before only SYSTEM and Administrators can.
-    Initialize-WRLFolder -Path $Root
+    $hasTask = [bool](Get-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue)
+    $folder  = Resolve-WRLFolder -Path $Root
+    $work    = $folder.Work
+    $trusted = $folder.Trusted
+    # Files in an unsafe folder prove nothing by themselves: only the task tells that it was really installed.
+    $priorInstall = $hasTask -or ($trusted -and ((Test-Path (Join-Path $Root 'state.dat')) -or (Test-Path (Join-Path $Root 'policy_original.json'))))
+    Set-WRLRoot $work
 
     # ------------------------------------------------------------
     # 1. Account selection
@@ -436,8 +447,9 @@ try {
     }
 
     # Re-install for another account: the previous one stops rotating and keeps its last code.
-    $prevState = Read-State
-    if ($prevState -and $prevState.User -and $prevState.User -ne $User -and $prevState.Mode -ne 'INIT' -and
+    $prevState = Read-State -Path (Join-Path $Root 'state.dat')
+    if ($prevState -and $prevState.User -and $prevState.User -ne $User -and $prevState.Mode -notin 'INIT', 'FIXED' -and
+        ($trusted -or (Test-LocalCredential -User $prevState.User -Password ([string]$prevState.Password)) -eq $true) -and
         (Get-LocalUser -Name $prevState.User -ErrorAction SilentlyContinue)) {
         Write-Host ''
         Write-Host "  '$($prevState.User)' will no longer rotate. Its password stays the last code applied: $($prevState.Password)" -ForegroundColor Yellow
@@ -727,7 +739,7 @@ try {
     $cur = ''
 
     # Re-install: the saved state usually knows the current code already.
-    foreach ($k in @(Get-KnownPasswords -State (Read-State) -User $User)) {
+    foreach ($k in @(Get-KnownPasswords -State (Read-State -Path (Join-Path $Root 'state.dat')) -User $User)) {
         if ((Test-LocalCredential -User $User -Password $k) -eq $true) { $cur = $k; break }
     }
 
@@ -791,12 +803,12 @@ try {
     Write-Host '5/9 Copying files' -ForegroundColor Cyan
     # Everything goes to 'staging' until you confirm. On a re-install the scheduled task is still running:
     # writing config.json here made it apply unconfirmed settings (up to resetting the wrong account).
-    $stage = Join-Path $Root 'staging'
+    $stage = Join-Path $work 'staging'
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Path (Join-Path $stage 'src') -Force | Out-Null
     Copy-Item (Join-Path $repo 'src\*') (Join-Path $stage 'src') -Recurse -Force
     foreach ($n in 'last_known_time.txt', 'last_sync.txt') {
-        if (Test-Path (Join-Path $Root $n)) { Copy-Item (Join-Path $Root $n) $stage }
+        if ($trusted -and (Test-Path (Join-Path $Root $n))) { Copy-Item (Join-Path $Root $n) $stage }
     }
 
     # ------------------------------------------------------------
@@ -880,7 +892,7 @@ try {
         Write-Host 'Preview (nothing has been modified yet):' -ForegroundColor White
         Write-Host ''
         $dry = & (Join-Path $stage 'src\Update-RollingPass.ps1') -DryRun -Root $stage
-        if (-not $dry) { throw "The preview failed: $(Get-Content (Join-Path $stage 'log.txt') -Tail 1 -ErrorAction SilentlyContinue)" }
+        if (-not $dry) { throw "The preview failed: $(Get-Content (Join-Path $stage 'log.txt') -Tail 1 -Encoding UTF8 -ErrorAction SilentlyContinue)" }
         $dry | Format-List | Out-Host
 
         $ans = Read-Host 'Is the target password correct? (Y/N / B=back)'
@@ -901,7 +913,10 @@ try {
         Write-Host 'Installation cancelled.' -ForegroundColor Yellow
 
         Remove-AccountsCreatedNow
-        if ($priorInstall) {
+        if (-not $trusted) {
+            Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "  $Root was not touched." -ForegroundColor Green
+        } elseif ($priorInstall) {
             Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
             Write-Host "  The existing installation in $Root is unchanged." -ForegroundColor Green
         } else {
@@ -914,26 +929,36 @@ try {
 
     # Confirmed. From here to the end there is no question: do not close the window.
     Write-Host ''
-    Write-Host 'Applying. Do not close this window.' -ForegroundColor Yellow
+    Write-Host 'Applying. Do not close this window. If it is interrupted, run Setup\Install.cmd again.' -ForegroundColor Yellow
     if ($priorInstall) {
-        $taskSuspended = Suspend-WRLTask
-        $lock = Enter-WRLLock -TimeoutMs 90000
-        if (-not $lock) { throw 'The scheduled task is still running. Try again in a minute.' }
+        # The task stays enabled: its runs wait for these locks, and Windows frees them if this window dies.
+        Set-WRLRoot $Root
+        $held = Enter-WRLExclusive -Untrusted:(-not $trusted)
+        Set-WRLRoot $work
+        if ($trusted) {
+            $undo = @{}
+            $files = @('config.json', 'state.dat' | ForEach-Object { Join-Path $Root $_ }) +
+                     @(Get-ChildItem (Join-Path $Root 'src') -Filter *.ps1 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            foreach ($f in $files) { $undo[$f] = if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllBytes($f) } else { $null } }
+        }
     }
-    New-Item -ItemType Directory -Path (Join-Path $Root 'src') -Force | Out-Null
-    Copy-Item (Join-Path $stage 'src\*') (Join-Path $Root 'src') -Recurse -Force
-    Copy-Item (Join-Path $stage 'config.json') (Join-Path $Root 'config.json') -Force
-    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------
     # 7. Security policy
     # ------------------------------------------------------------
     Write-Host ''
     Write-Host '7/9 Local security policy' -ForegroundColor Cyan
-    $polBackup = Join-Path $Root 'policy_original.json'
+    $polBackup = Join-Path $work 'policy_original.json'
+    if (-not $trusted -and $priorInstall) {
+        # Data only, and only if every value makes sense. Scripts are never taken from an unsafe folder.
+        $old = Read-WRLPolicyBackup (Join-Path $Root 'policy_original.json')
+        if ($old) { Write-WRLFile -Path $polBackup -Bytes ([Text.Encoding]::UTF8.GetBytes(($old | ConvertTo-Json))) }
+    }
     if (Test-Path $polBackup) {
         # Re-install: the current policy is already the relaxed one, keep the TRUE original.
         Write-Host '   Existing policy backup kept (re-install).' -ForegroundColor Gray
+    } elseif ($priorInstall -and $hasTask) {
+        Write-Host '   No usable backup of the original policy: uninstalling will only put the 42-day expiration back.' -ForegroundColor Yellow
     } else {
         $orig = Get-SecPolicyValues
         Write-WRLFile -Path $polBackup -Bytes ([Text.Encoding]::UTF8.GetBytes(($orig | ConvertTo-Json)))
@@ -946,7 +971,35 @@ try {
     # ------------------------------------------------------------
     Write-Host ''
     Write-Host '8/9 Initial state and scheduled task' -ForegroundColor Cyan
-    Save-State @{ User = $User; Password = $cur; Mode = 'INIT'; Updated = (Get-Date).ToString('o') }
+    # Order matters if everything stops here: scripts, then state, then config. The state still knows the
+    # previous account, which the task keeps handling until config.json is replaced.
+    Copy-WRLScripts -From (Join-Path $stage 'src') -To (Join-Path $work 'src')
+    $init = @{ User = $User; Password = $cur; Mode = 'INIT'; Updated = (Get-Date).ToString('o') }
+    if ($prevState -and $prevState.User -and $prevState.User -ne $User) {
+        $init.Previous = @{ User = [string]$prevState.User; Password = [string]$prevState.Password }
+    }
+    Save-State $init
+    Write-WRLFile -Path (Join-Path $work 'config.json') -Bytes ([IO.File]::ReadAllBytes((Join-Path $stage 'config.json')))
+    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+
+    if (-not $trusted) {
+        # Windows refuses to rename a folder that holds an open file: only the mutex is kept.
+        Exit-WRLExclusive $held -FileOnly
+        $aside = '{0}.untrusted-{1}' -f $Root, (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+        for ($i = 1; Test-Path -LiteralPath $Root; $i++) {
+            try { [IO.Directory]::Move($Root, $aside) }
+            catch { if ($i -ge 5) { throw "Could not move $Root ($($_.Exception.Message)). Close the windows that show it, then run Setup\Install.cmd again." }; Start-Sleep -Seconds 1 }
+        }
+        try { Publish-WRLFolder -From $work -To $Root }
+        catch {
+            # The task would run whatever someone put there, as SYSTEM.
+            if ($hasTask) { Unregister-ScheduledTask -TaskName 'win-roll-lock' -Confirm:$false -ErrorAction SilentlyContinue }
+            throw "$($_.Exception.Message) For safety the scheduled task was removed: the password of '$User' no longer changes until Setup\Install.cmd succeeds."
+        }
+        $work = $Root; $trusted = $true
+        Set-WRLRoot $Root
+        Write-Host "   Old folder kept in $aside. Its scripts and account list were not reused." -ForegroundColor Yellow
+    }
 
     $ps  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $scr = Join-Path $Root 'src\Update-RollingPass.ps1'
@@ -1015,9 +1068,10 @@ $wlanTrigger
 </Task>
 "@
     # The password may change as soon as the task exists: no automatic undo from here.
-    if ($lock) { $lock.Dispose(); $lock = $null }
     Register-ScheduledTask -TaskName 'win-roll-lock' -Xml $xml -Force | Out-Null
     $taskRegistered = $true
+    # The first run needs run.lock. The old mutex is kept until it is over, for runs of the previous version.
+    Exit-WRLExclusive $held -FileOnly
 
     # ------------------------------------------------------------
     # 9. First run
@@ -1026,8 +1080,9 @@ $wlanTrigger
     Write-Host '9/9 First run' -ForegroundColor Cyan
     & $ps -NoProfile -ExecutionPolicy Bypass -File $scr
     $firstRunCode = $LASTEXITCODE
+    Exit-WRLExclusive $held
     $logPath = Join-Path $Root 'log.txt'
-    if (Test-Path $logPath) { Get-Content $logPath -Tail 5 }
+    if (Test-Path $logPath) { Get-Content $logPath -Tail 5 -Encoding UTF8 }
     # Exit code 0 is not enough: Windows must really accept the code that was announced.
     $state   = Read-State
     $applied = $state -and $state.User -eq $User -and $state.Mode -ne 'INIT' -and $state.Password -and
@@ -1050,15 +1105,25 @@ catch {
     Write-Host '============================================================' -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
 
-    if ($lock) { $lock.Dispose(); $lock = $null }
     if ($taskRegistered) {
+        Exit-WRLExclusive $held
         Write-RecoveryHelp
     } elseif ($priorInstall) {
-        # The previous task still exists: put it back in service rather than leave the code frozen.
-        if ($taskSuspended) {
-            Enable-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue | Out-Null
-            Write-Host 'The existing scheduled task was turned back on.' -ForegroundColor Yellow
+        # Under the same lock: put back the files that the existing task uses, exactly as they were.
+        if ($undo) {
+            try {
+                foreach ($f in $undo.Keys) {
+                    if ($null -ne $undo[$f]) { Write-WRLFile -Path $f -Bytes $undo[$f] }
+                    elseif (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+                }
+                Write-Host 'The existing installation was put back as it was: its scheduled task keeps working.' -ForegroundColor Yellow
+            } catch {
+                Write-Host "Could not put the existing installation back ($($_.Exception.Message)). Run Setup\Install.cmd again." -ForegroundColor Red
+            }
         }
+        Exit-WRLExclusive $held
+        if (-not $trusted) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($createdNow.Count -gt 0) { Write-Host "Accounts created by this run and kept: $($createdNow -join ', ')." -ForegroundColor Yellow }
     } else {
         # Fresh install: the password was not touched. Undo what was done.
         if ($policyTouched) {
@@ -1067,15 +1132,18 @@ catch {
                 $orig.Keys | ForEach-Object { $h[$_] = $orig[$_] }
                 Set-SecPolicyValues $h
                 Write-Host 'Security policy put back as it was.' -ForegroundColor Yellow
-                Remove-Item (Join-Path $Root 'policy_original.json'), (Join-Path $Root 'state.dat') -Force -ErrorAction SilentlyContinue
+                Remove-Item (Join-Path $work 'policy_original.json'), (Join-Path $work 'state.dat') -Force -ErrorAction SilentlyContinue
             } catch {
                 Write-Host "Could not restore the security policy ($($_.Exception.Message)): run Setup\Uninstall.cmd." -ForegroundColor Red
             }
         }
         Write-Host 'The password of the account was NOT changed.' -ForegroundColor Yellow
-        if ($createdNow.Count -gt 0) {
+        if (-not $trusted) {
+            Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+            if ($createdNow.Count -gt 0) { Write-Host "Accounts created by this run and kept: $($createdNow -join ', ')." -ForegroundColor Yellow }
+        } elseif ($createdNow.Count -gt 0) {
             Write-Host "Accounts created by this run and kept: $($createdNow -join ', '). Setup\Uninstall.cmd can delete them." -ForegroundColor Yellow
-        } elseif (-not $policyTouched -and (Test-Path $Root) -and @(Get-ChildItem $Root -Force).Count -eq 0) {
+        } elseif ($folder -and -not $policyTouched -and (Test-Path $Root) -and @(Get-ChildItem $Root -Force).Count -eq 0) {
             Remove-Item $Root -Force -ErrorAction SilentlyContinue
         }
     }

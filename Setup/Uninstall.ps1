@@ -106,8 +106,8 @@ function ConvertTo-Plain([SecureString]$s) {
 # Order: everything is asked first, then the fixed password is applied and verified, and only then is the
 # task removed. The other way round, closing the window at the password prompt left an account stuck on
 # its last daily code, with no task and no explanation.
-$lock          = $null
-$taskSuspended = $false
+$held          = $null
+$task          = $null
 $passwordDone  = $false
 $rollUser      = ''
 
@@ -115,11 +115,20 @@ try {
     # ------------------------------------------------------------
     # 0. Pre-flight check: an interrupted install or a damaged config.json must still be removable
     # ------------------------------------------------------------
+    Restore-WRLLeftover -Path $Root
+    $trusted = (-not (Test-Path $Root)) -or
+        (Get-WRLFolderTrust -Sddl (Get-Acl -LiteralPath $Root).Sddl -AdminSids (Get-WRLAdminSids)) -ne 'unsafe'
     $cfgPath     = Get-WRLPath 'config.json'
     $polPath     = Get-WRLPath 'policy_original.json'
     $createdPath = Get-WRLPath 'created_accounts.json'
     $task        = Get-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue
     $created     = @(Read-WRLList $createdPath | Where-Object { Get-LocalUser -Name $_ -ErrorAction SilentlyContinue })
+
+    if (-not $trusted) {
+        Write-Host "$Root can be modified by a standard account: its list of created accounts is ignored." -ForegroundColor Yellow
+        if ($created.Count -gt 0) { Write-Host "It names: $($created -join ', '). Delete them by hand if you do not need them." -ForegroundColor Yellow }
+        $created = @()
+    }
 
     if (-not $task -and $created.Count -eq 0 -and -not (Test-Path $cfgPath) -and -not (Test-Path $polPath) -and -not (Test-Path (Get-WRLPath 'state.dat'))) {
         Write-Host "No win-roll-lock installation found ($Root). Nothing to uninstall." -ForegroundColor Yellow
@@ -128,13 +137,13 @@ try {
 
     $state = Read-State
     if (Test-Path $cfgPath) {
-        try { $rollUser = [string](Get-Content $cfgPath -Raw | ConvertFrom-Json).User }
+        try { $rollUser = [string](Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json).User }
         catch { Write-Host "config.json is damaged: $($_.Exception.Message)" -ForegroundColor Yellow }
     }
     if (-not $rollUser -and $state) { $rollUser = [string]$state.User }
 
     # The password was changed at least once? If the install stopped before that, there is nothing to replace.
-    $rotated = [bool]$task -or ($state -and $state.Mode -ne 'INIT')
+    $rotated = [bool]$task -or ($state -and $state.Mode -notin 'INIT', 'FIXED')
     if (-not $rollUser -and $rotated) {
         do {
             $rollUser = (Read-Host 'Name of the account that has the rolling password (empty = skip)').Trim()
@@ -217,16 +226,24 @@ try {
     }
 
     # ------------------------------------------------------------
-    # 4. Pause the task, apply the fixed password, then remove the task
+    # 4. Lock the task out, apply the fixed password, then remove the task
     # ------------------------------------------------------------
-    $taskSuspended = Suspend-WRLTask
-    if (Test-Path $Root) {
-        $lock = Enter-WRLLock -TimeoutMs 90000
-        if (-not $lock) { throw 'The scheduled task is still running. Try again in a minute.' }
-    }
+    Write-Host ''
+    Write-Host 'Do not close this window. If it is interrupted, run Setup\Uninstall.cmd again (until then the daily code may still be the valid one).' -ForegroundColor Yellow
+    $held = Enter-WRLExclusive -Untrusted:(-not $trusted)
 
     if ($needPassword) {
-        $how = Set-AccountPassword -User $rollUser -New $p1 -Old @(Get-KnownPasswords -State (Read-State) -User $rollUser)
+        $known = @(Get-KnownPasswords -State (Read-State) -User $rollUser)
+        $good  = @($known | Where-Object { (Test-LocalCredential -User $rollUser -Password $_) -eq $true })
+        if ($good.Count -gt 0) { $known = @($good[0]) }
+        # A task installed by the first version only knows one password: it gets the current scripts, in case it
+        # has to take over again.
+        if ($task -and $trusted -and -not (Select-String -Path (Get-WRLPath 'src\Common.ps1') -Pattern 'Get-KnownPasswords' -Quiet -ErrorAction SilentlyContinue)) {
+            Copy-WRLScripts -From (Join-Path $repo 'src') -To (Get-WRLPath 'src')
+        }
+        # Written first: if this stops right after the change, the task still knows both passwords.
+        try { Save-State @{ User = $rollUser; Password = $(if ($known.Count) { $known[0] } else { '' }); Pending = $p1; Mode = 'UNINSTALL'; Updated = (Get-Date).ToString('o') } } catch { }
+        $how = Set-AccountPassword -User $rollUser -New $p1 -Old $known
         # An empty password cannot be checked this way (Windows refuses it for a network logon).
         if ($p1 -ne '' -and (Test-LocalCredential -User $rollUser -Password $p1) -eq $false -and -not (Test-AccountLocked -User $rollUser)) {
             throw "Windows does not accept the new password of '$rollUser'."
@@ -242,24 +259,24 @@ try {
 
     if ($task) {
         Unregister-ScheduledTask -TaskName 'win-roll-lock' -Confirm:$false
-        $taskSuspended = $false
+        $task = $null
         Write-Host 'Scheduled task removed.'
     }
+    # A run already waiting for the lock would put the daily code back once it is released: no config, no change.
+    if (Test-Path $cfgPath) { Move-Item $cfgPath (Get-WRLPath 'config.removed.json') -Force }
     Set-LogonBanner -Text $null
 
     # ------------------------------------------------------------
     # 5. Original security policy (AFTER the fixed password: restoring
     #    complexity / minimum length first made a short password like 1234 fail)
     # ------------------------------------------------------------
-    if (Test-Path $polPath) {
-        $o = Get-Content $polPath -Raw | ConvertFrom-Json
-        $h = @{}
-        $o.PSObject.Properties | ForEach-Object { $h[$_.Name] = [int]$_.Value }
-        Set-SecPolicyValues $h
+    $orig = Read-WRLPolicyBackup $polPath
+    if ($orig) {
+        Set-SecPolicyValues $orig
         Write-Host 'Security policy restored.'
     } elseif ($rotated) {
         Set-SecPolicyValues @{ MaximumPasswordAge = 42 }
-        Write-Host 'No backup found: expiration reset to 42 days.'
+        Write-Host 'No usable backup found: expiration reset to 42 days.'
     }
 
     # ------------------------------------------------------------
@@ -277,9 +294,12 @@ try {
     # ------------------------------------------------------------
     # 7. Files
     # ------------------------------------------------------------
-    if ($lock) { $lock.Dispose(); $lock = $null }
+    Exit-WRLExclusive $held
     if (-not $KeepFiles -and (Test-Path $Root)) {
-        Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 3 -and (Test-Path $Root); $i++) {
+            if ($i) { Start-Sleep -Seconds 1 }
+            Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if (Test-Path $Root) { Write-Host "Folder $Root could not be fully removed: delete it by hand." -ForegroundColor Yellow }
         else { Write-Host "Folder $Root removed." }
     }
@@ -295,17 +315,13 @@ catch {
     Write-Host '============================================================' -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
 
-    if ($lock) { $lock.Dispose(); $lock = $null }
-    if ($taskSuspended) {
-        if ($passwordDone) {
-            # Turning it back on would replace the fixed password by the daily code.
-            Write-Host "The fixed password of '$rollUser' is in place. The task is disabled: run Uninstall.cmd again to finish." -ForegroundColor Yellow
-        } else {
-            Enable-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue | Out-Null
-            Write-Host "Nothing was removed: the task was turned back on, '$rollUser' keeps its daily code. Run Uninstall.cmd again." -ForegroundColor Yellow
-        }
+    Exit-WRLExclusive $held
+    if ($passwordDone -and $task) {
+        Write-Host "The fixed password of '$rollUser' was set, but the task is still there and will put the daily code back within 15 minutes. Run Setup\Uninstall.cmd again." -ForegroundColor Yellow
     } elseif ($passwordDone) {
-        Write-Host "The fixed password of '$rollUser' is in place. Run Uninstall.cmd again to finish the cleanup." -ForegroundColor Yellow
+        Write-Host "The fixed password of '$rollUser' is in place. Run Setup\Uninstall.cmd again to finish the cleanup." -ForegroundColor Yellow
+    } elseif ($task) {
+        Write-Host "The task is still active: '$rollUser' keeps its daily code. Run Setup\Uninstall.cmd again." -ForegroundColor Yellow
     }
     Wait-BeforeExit 1
 }
