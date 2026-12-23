@@ -93,6 +93,6 @@ Describe 'Vrai Windows' -Skip:(-not $ci) {
         Start-Sleep 15
         $o += "b bon apres 15s VC=$(Test-LocalCredential -User $user -Password $b) a faux VC=$(Test-LocalCredential -User $user -Password $a) lock=$(Test-AccountLocked -User $user)"
         $o += (net accounts | Out-String) -replace '\s+', ' '
-        ($o -join ' ## ') | Should -Be 'x'
+        $o | ForEach-Object { Write-Host "DIAG $_" }
     }
 }
