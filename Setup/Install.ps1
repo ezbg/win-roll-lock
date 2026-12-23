@@ -24,7 +24,7 @@ if (-not $isAdmin) {
     if ([string]::IsNullOrEmpty($self)) { $self = $MyInvocation.MyCommand.Definition }
     if ([string]::IsNullOrEmpty($self)) {
         Write-Host 'Cannot determine script path. Aborting.' -ForegroundColor Red
-        return 1
+        exit 1
     }
 
     $quotedSelf = '"' + $self + '"'
@@ -32,12 +32,14 @@ if (-not $isAdmin) {
         '-NoProfile'
         '-ExecutionPolicy', 'Bypass'
         '-File',   $quotedSelf
-        '-Format', ('"' + $Format + '"')
-        '-Root',   ('"' + $Root   + '"')
+        '-Root',   ('"' + $Root.TrimEnd('\') + '"')
     )
+    if ($Format)     { $argsList += @('-Format',     ('"' + $Format     + '"')) }
     if ($User)       { $argsList += @('-User',       ('"' + $User       + '"')) }
     if ($Prefix)     { $argsList += @('-Prefix',     ('"' + $Prefix     + '"')) }
-    if ($MasterCode) { $argsList += @('-MasterCode', ('"' + $MasterCode + '"')) }
+    # The MasterCode is not forwarded: a command line is visible to every process and can end up in the
+    # event log. The elevated window asks for it.
+    if ($MasterCode) { Write-Host 'The MasterCode will be asked again in the administrator window.' -ForegroundColor Yellow }
     if ($NoPause)    { $argsList += '-NoPause' }
     $argString = $argsList -join ' '
 
@@ -56,22 +58,40 @@ if (-not $isAdmin) {
         Write-Host ''
         Write-Host 'Press any key to close...' -ForegroundColor Yellow
         $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
-        return 1
+        exit 1
     }
 
     if (-not $p) {
         Write-Host 'Start-Process returned nothing.' -ForegroundColor Red
-        return 1
+        exit 1
     }
 
     $p.WaitForExit()
-    return $p.ExitCode
+    exit $p.ExitCode
 }
 
 # ============================================================
 # 2. ADMIN — from here we are elevated
 # ============================================================
 $ErrorActionPreference = 'Stop'
+
+function Wait-BeforeExit {
+    param([int]$Code)
+    if (-not $NoPause) {
+        Write-Host ''
+        Write-Host 'Press any key to close...' -ForegroundColor Yellow
+        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+    }
+    exit $Code
+}
+
+# Stops with a readable message: a plain 'throw' here closed the elevated window at once.
+function Stop-Install {
+    param([string]$Message)
+    Write-Host ''
+    Write-Host $Message -ForegroundColor Red
+    Wait-BeforeExit 1
+}
 
 # Détecte la racine du dépôt quel que soit l'emplacement du script :
 #  - Setup\Install.ps1   → parent = racine du repo
@@ -85,19 +105,26 @@ $repo = $repoCandidates | Where-Object {
 } | Select-Object -First 1
 
 if (-not $repo) {
-    throw "Cannot locate 'src\Common.ps1'. Check the repository structure (expected: <repo>\src\Common.ps1)."
+    Stop-Install "Cannot find 'src\Common.ps1' next to the Setup folder. If you opened the ZIP, extract it completely first."
 }
 
 . (Join-Path $repo 'src\Common.ps1')
 . (Join-Path $repo 'src\Security-Policy.ps1')
 . (Join-Path $repo 'src\Time-Sync.ps1')
 
+$Root = $Root.TrimEnd('\')
 Set-WRLRoot $Root
+
+# Only day / month / year fields: 'mm' means minutes in a .NET format, the password would change every minute.
+if ($Format -and $Format -cnotmatch '^(dd|MM|yyyy|yy)+$') {
+    Stop-Install "Invalid -Format '$Format'. Use ddMM or MMdd (case matters)."
+}
 
 # Installation deja presente ? (reinstallation par-dessus). Dans ce cas, une annulation ne doit
 # PAS supprimer le dossier (la tache planifiee tourne encore et en a besoin), et la sauvegarde de
 # la strategie d'origine ne doit pas etre ecrasee par la strategie deja modifiee.
-$priorInstall = Test-Path (Join-Path $Root 'config.json')
+$priorInstall = [bool](Get-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue) -or
+    (Test-Path (Join-Path $Root 'state.dat')) -or (Test-Path (Join-Path $Root 'policy_original.json'))
 
 # Detecte la convention de date locale pour proposer le bon format de rolling.
 # Retourne 'ddMM' (jour d'abord, majorite du monde) ou 'MMdd' (mois d'abord, US).
@@ -151,7 +178,7 @@ if (Test-WindowsHelloEnabled) {
     Write-Host '  (not the PIN) to use the rolling password.' -ForegroundColor Gray
     Write-Host ''
     $helloAck = Read-Host 'Continue anyway? (Y/N)'
-    if ($helloAck -notmatch '^(y|yes|o|oui)$') { throw 'Installation cancelled.' }
+    if ($helloAck -notmatch '^(y|yes|o|oui)$') { Stop-Install 'Installation cancelled. Nothing was changed.' }
 }
 
 if ([string]::IsNullOrEmpty($MasterCode)) {
@@ -174,7 +201,7 @@ if ([string]::IsNullOrEmpty($MasterCode)) {
     Write-Host '============================================================' -ForegroundColor Cyan
     Write-Host ''
     $MasterCode = Read-Host 'MasterCode'
-    if ([string]::IsNullOrEmpty($MasterCode)) { throw 'MasterCode is required.' }
+    if ([string]::IsNullOrEmpty($MasterCode)) { Stop-Install 'MasterCode is required. Nothing was changed.' }
 }
 
 function ConvertTo-Plain([SecureString]$s) {
@@ -219,33 +246,65 @@ function Invoke-WithSpinner {
     return $result
 }
 
-function Wait-BeforeExit {
-    param([int]$Code)
-    if (-not $NoPause) {
-        Write-Host ''
-        Write-Host 'Press any key to close...' -ForegroundColor Yellow
-        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
-    }
-    exit $Code
-}
+# Accounts created by THIS run. created_accounts.json also lists those of earlier installs: cancelling a
+# re-install must not delete them (one of them is the recovery account).
+$createdNow = New-Object System.Collections.ArrayList
 
 function Add-CreatedAccount {
     param([Parameter(Mandatory)][string]$Name)
-    if (-not (Test-Path $Root)) {
-        New-Item -ItemType Directory -Path $Root -Force | Out-Null
-    }
+    [void]$createdNow.Add($Name)
     $path = Join-Path $Root 'created_accounts.json'
-    $list = @()
-    if (Test-Path $path) {
-        try { $list = @(Get-Content $path -Raw | ConvertFrom-Json) } catch { $list = @() }
-    }
-    if ($list -notcontains $Name) {
-        $list += $Name
-        $list | ConvertTo-Json | Set-Content $path -Encoding UTF8
+    $list = @(Read-WRLList $path)
+    if ($list -notcontains $Name) { Write-WRLList -Path $path -Items ($list + $Name) }
+}
+
+function Remove-AccountsCreatedNow {
+    $path = Join-Path $Root 'created_accounts.json'
+    foreach ($name in @($createdNow)) {
+        if ($name -eq $env:USERNAME) {
+            Write-Host "  Skipping '$name' (current session)." -ForegroundColor Yellow
+            continue
+        }
+        try {
+            Remove-LocalUser -Name $name -ErrorAction Stop
+            Write-Host "  Account '$name' deleted." -ForegroundColor Green
+            Write-WRLList -Path $path -Items @(Read-WRLList $path | Where-Object { $_ -ne $name })
+        } catch {
+            Write-Host "  Failed to delete '$name': $($_.Exception.Message)" -ForegroundColor Red
+        }
     }
 }
 
+# An admin reset is not neutral: Windows cannot decrypt the user's DPAPI keys and EFS files any more.
+# It used to be applied silently after 3 typing mistakes.
+function Confirm-AdminReset {
+    Write-Host '   Without the current password, Windows must RESET it. The account then loses its saved' -ForegroundColor Yellow
+    Write-Host '   passwords (browsers, Credential Manager) and its EFS-encrypted files.' -ForegroundColor Yellow
+    return ((Read-Host '   Reset anyway? (Y/N)') -match '^(y|yes|o|oui)$')
+}
+
+# How to get back in, whatever the point where things stopped.
+function Write-RecoveryHelp {
+    Write-Host ''
+    Write-Host "  If '$User' is refused at the logon screen, try in this order:" -ForegroundColor White
+    Write-Host '    1. the code of the day, 2. the code of the day before, 3. your previous password.' -ForegroundColor Gray
+    if ($rescue) {
+        Write-Host "  Otherwise sign in with the recovery account '$($rescue.Name)' and run Setup\Uninstall.cmd:" -ForegroundColor White
+        Write-Host '  it lets you set a new fixed password.' -ForegroundColor Gray
+    }
+}
+
+# What must be undone if the installation fails: nothing before these are set.
+$rescue         = $null
+$lock           = $null
+$policyTouched  = $false
+$taskSuspended  = $false
+$taskRegistered = $false
+
 try {
+    # First of all: nothing is written in the folder before only SYSTEM and Administrators can.
+    Initialize-WRLFolder -Path $Root
+
     # ------------------------------------------------------------
     # 1. Account selection
     # ------------------------------------------------------------
@@ -323,7 +382,7 @@ try {
                     $pwd2 = Read-Host "Confirm password" -AsSecureString
                     $plain1 = ConvertTo-Plain $pwd1
                     $plain2 = ConvertTo-Plain $pwd2
-                    if ($plain1 -ne $plain2) {
+                    if ($plain1 -cne $plain2) {
                         Write-Host 'Passwords do not match. Try again.' -ForegroundColor Red
                         continue
                     }
@@ -338,6 +397,8 @@ try {
                                    -Description 'win-roll-lock rolling account' | Out-Null
                     Write-Host "   Account '$newName' created." -ForegroundColor Green
                     Add-CreatedAccount -Name $newName
+                    # New-LocalUser adds the account to no group: without this it is not shown on the logon screen.
+                    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $newName
 
                     if ($addAdmin) {
                         Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $newName
@@ -372,6 +433,17 @@ try {
     }
     if ($isExplicitUser) {
         Write-Host "   Account: $($lu.Name)" -ForegroundColor Green
+    }
+
+    # Re-install for another account: the previous one stops rotating and keeps its last code.
+    $prevState = Read-State
+    if ($prevState -and $prevState.User -and $prevState.User -ne $User -and $prevState.Mode -ne 'INIT' -and
+        (Get-LocalUser -Name $prevState.User -ErrorAction SilentlyContinue)) {
+        Write-Host ''
+        Write-Host "  '$($prevState.User)' will no longer rotate. Its password stays the last code applied: $($prevState.Password)" -ForegroundColor Yellow
+        Write-Host '  Note it, or run Setup\Uninstall.cmd first to give this account a fixed password.' -ForegroundColor Yellow
+        $ans = Read-Host "  Continue with '$User'? (Y/N)"
+        if ($ans -notmatch '^(y|yes|o|oui)$') { throw 'Installation cancelled.' }
     }
 
     # ------------------------------------------------------------
@@ -445,7 +517,7 @@ try {
                 $rp2 = Read-Host 'Confirm password' -AsSecureString
                 $plain1 = ConvertTo-Plain $rp1
                 $plain2 = ConvertTo-Plain $rp2
-                if ($plain1 -ne $plain2) {
+                if ($plain1 -cne $plain2) {
                     Write-Host 'Passwords do not match. Try again.' -ForegroundColor Red
                     continue
                 }
@@ -459,8 +531,9 @@ try {
             try {
                 New-LocalUser -Name $rn -Password $rp1 -PasswordNeverExpires `
                                -Description 'win-roll-lock recovery' | Out-Null
-                Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $rn
                 Add-CreatedAccount -Name $rn
+                Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $rn
+                Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $rn
                 $rescue = Get-LocalUser -Name $rn
                 Write-Host "   Account '$rn' created and added to Administrators." -ForegroundColor Green
                 break
@@ -573,7 +646,7 @@ try {
                     $sec2 = Read-Host 'Confirm password' -AsSecureString
                     $p1   = ConvertTo-Plain $sec1
                     $p2   = ConvertTo-Plain $sec2
-                    if ($p1 -ne $p2) {
+                    if ($p1 -cne $p2) {
                         Write-Host '   Passwords do not match. Try again.' -ForegroundColor Red
                         continue
                     }
@@ -653,7 +726,14 @@ try {
 
     $cur = ''
 
-    if (-not $targetHasPwd) {
+    # Re-install: the saved state usually knows the current code already.
+    foreach ($k in @(Get-KnownPasswords -State (Read-State) -User $User)) {
+        if ((Test-LocalCredential -User $User -Password $k) -eq $true) { $cur = $k; break }
+    }
+
+    if ($cur) {
+        Write-Host "  Current password of '$User' already known from the existing installation." -ForegroundColor Green
+    } elseif (-not $targetHasPwd) {
         Write-Host "  Account '$User' currently has NO password." -ForegroundColor Yellow
         Write-Host '  The rolling password will be set on first run.' -ForegroundColor Gray
         Write-Host ''
@@ -669,9 +749,8 @@ try {
             $inp = ConvertTo-Plain (Read-Host "  Enter the current '$User' password" -AsSecureString)
 
             if ($inp -match '^[Ff]$') {
-                Write-Host '   OK - admin reset will be used on first run.' -ForegroundColor Yellow
-                $cur = ''
-                break
+                if (Confirm-AdminReset) { $cur = ''; break }
+                continue
             }
 
             if ([string]::IsNullOrEmpty($inp)) {
@@ -696,9 +775,10 @@ try {
 
             $failCount++
             if ($failCount -ge 3) {
-                Write-Host '   Too many failed attempts - admin reset will be used.' -ForegroundColor Yellow
-                $cur = ''
-                break
+                Write-Host '   Too many failed attempts.' -ForegroundColor Yellow
+                if (Confirm-AdminReset) { $cur = ''; break }
+                $failCount = 0
+                continue
             }
             Write-Host "   Invalid password ($failCount/3)." -ForegroundColor Red
         }
@@ -709,8 +789,15 @@ try {
     # ------------------------------------------------------------
     Write-Host ''
     Write-Host '5/9 Copying files' -ForegroundColor Cyan
-    New-Item -ItemType Directory -Path "$Root\src" -Force | Out-Null
-    Copy-Item (Join-Path $repo 'src\*') "$Root\src" -Recurse -Force
+    # Everything goes to 'staging' until you confirm. On a re-install the scheduled task is still running:
+    # writing config.json here made it apply unconfirmed settings (up to resetting the wrong account).
+    $stage = Join-Path $Root 'staging'
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    New-Item -ItemType Directory -Path (Join-Path $stage 'src') -Force | Out-Null
+    Copy-Item (Join-Path $repo 'src\*') (Join-Path $stage 'src') -Recurse -Force
+    foreach ($n in 'last_known_time.txt', 'last_sync.txt') {
+        if (Test-Path (Join-Path $Root $n)) { Copy-Item (Join-Path $Root $n) $stage }
+    }
 
     # ------------------------------------------------------------
     # 6. Timestamp format + dry run
@@ -782,18 +869,19 @@ try {
         # Write config.json with the chosen format
         $cfg = [ordered]@{
             User = $User; Format = $Format; Prefix = $Prefix; MasterCode = $MasterCode
-            MinYear = (Get-Date).Year
+            MinYear = 2026   # fixed: taken from the clock, a wrong year at install made every real network time look too old
             NtpServers = @('pool.ntp.org', 'time.cloudflare.com', 'time.windows.com')
             Banner = $true
         }
-        $cfg | ConvertTo-Json | Set-Content (Join-Path $Root 'config.json') -Encoding UTF8
+        $cfg | ConvertTo-Json | Set-Content (Join-Path $stage 'config.json') -Encoding UTF8
 
         # Dry run: show what the target password would be today
         Write-Host ''
         Write-Host 'Preview (nothing has been modified yet):' -ForegroundColor White
         Write-Host ''
-        $dry = & (Join-Path $Root 'src\Update-RollingPass.ps1') -DryRun -Root $Root
-        $dry | Format-List
+        $dry = & (Join-Path $stage 'src\Update-RollingPass.ps1') -DryRun -Root $stage
+        if (-not $dry) { throw "The preview failed: $(Get-Content (Join-Path $stage 'log.txt') -Tail 1 -ErrorAction SilentlyContinue)" }
+        $dry | Format-List | Out-Host
 
         $ans = Read-Host 'Is the target password correct? (Y/N / B=back)'
         if ($ans -match '^(y|yes|o|oui)$') {
@@ -812,32 +900,11 @@ try {
         Write-Host ''
         Write-Host 'Installation cancelled.' -ForegroundColor Yellow
 
-        # Delete accounts created during this install
-        $createdPath = Join-Path $Root 'created_accounts.json'
-        if (Test-Path $createdPath) {
-            try { $created = @(Get-Content $createdPath -Raw | ConvertFrom-Json) } catch { $created = @() }
-            foreach ($name in $created) {
-                if (-not $name) { continue }
-                if ($name -eq $env:USERNAME) {
-                    Write-Host "  Skipping '$name' (current session)." -ForegroundColor Yellow
-                    continue
-                }
-                try {
-                    Remove-LocalUser -Name $name -ErrorAction Stop
-                    Write-Host "  Account '$name' deleted." -ForegroundColor Green
-                } catch {
-                    Write-Host "  Failed to delete '$name': $($_.Exception.Message)" -ForegroundColor Red
-                }
-            }
-        }
-
-        # Delete the install folder (config.json, src, state, etc.) - only if it's a fresh install.
-        # On a re-install the scheduled task still relies on it: wiping it would leave the account
-        # stuck on its current password with no state to recover from.
+        Remove-AccountsCreatedNow
         if ($priorInstall) {
-            Write-Host "  Existing installation kept in $Root (config.json from this run was already rewritten:" -ForegroundColor Yellow
-            Write-Host "  run Install again to fix it, or Uninstall to remove everything)." -ForegroundColor Yellow
-        } elseif (Test-Path $Root) {
+            Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "  The existing installation in $Root is unchanged." -ForegroundColor Green
+        } else {
             Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
             Write-Host "  Folder $Root removed." -ForegroundColor Green
         }
@@ -845,8 +912,18 @@ try {
         Wait-BeforeExit 1
     }
 
-    # Restrict permissions on the install folder
-    & icacls $Root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    # Confirmed. From here to the end there is no question: do not close the window.
+    Write-Host ''
+    Write-Host 'Applying. Do not close this window.' -ForegroundColor Yellow
+    if ($priorInstall) {
+        $taskSuspended = Suspend-WRLTask
+        $lock = Enter-WRLLock -TimeoutMs 90000
+        if (-not $lock) { throw 'The scheduled task is still running. Try again in a minute.' }
+    }
+    New-Item -ItemType Directory -Path (Join-Path $Root 'src') -Force | Out-Null
+    Copy-Item (Join-Path $stage 'src\*') (Join-Path $Root 'src') -Recurse -Force
+    Copy-Item (Join-Path $stage 'config.json') (Join-Path $Root 'config.json') -Force
+    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------
     # 7. Security policy
@@ -859,8 +936,9 @@ try {
         Write-Host '   Existing policy backup kept (re-install).' -ForegroundColor Gray
     } else {
         $orig = Get-SecPolicyValues
-        $orig | ConvertTo-Json | Set-Content $polBackup -Encoding UTF8
+        Write-WRLFile -Path $polBackup -Bytes ([Text.Encoding]::UTF8.GetBytes(($orig | ConvertTo-Json)))
     }
+    $policyTouched = $true
     Set-RollingPolicy
 
     # ------------------------------------------------------------
@@ -878,6 +956,10 @@ try {
     $q3raw = '<QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[EventID=10000]]</Select></Query></QueryList>'
     $q4raw = '<QueryList><Query Id="0" Path="Microsoft-Windows-WLAN-AutoConfig/Operational"><Select Path="Microsoft-Windows-WLAN-AutoConfig/Operational">*[System[EventID=8001]]</Select></Query></QueryList>'
 
+    # Fast startup (default on laptops) resumes a hibernated kernel: Windows does not fire BootTrigger then.
+    # Kernel-Boot logs event 27 ("boot type") on every kind of start.
+    $q5raw = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Boot''] and EventID=27]]</Select></Query></QueryList>'
+
     # The WLAN channel doesn't exist on machines without Wi-Fi: subscribing to it would make
     # Register-ScheduledTask fail ("The specified query is invalid").
     $hasWlanLog = [bool](Get-WinEvent -ListLog 'Microsoft-Windows-WLAN-AutoConfig/Operational' -ErrorAction SilentlyContinue)
@@ -885,6 +967,9 @@ try {
     $q2 = [System.Security.SecurityElement]::Escape($q2raw)
     $q3 = [System.Security.SecurityElement]::Escape($q3raw)
     $q4 = [System.Security.SecurityElement]::Escape($q4raw)
+    $q5 = [System.Security.SecurityElement]::Escape($q5raw)
+    $psXml  = [System.Security.SecurityElement]::Escape($ps)
+    $scrXml = [System.Security.SecurityElement]::Escape($scr)
     $wlanTrigger = if ($hasWlanLog) { "    <EventTrigger><Enabled>true</Enabled><Delay>PT5S</Delay><Subscription>$q4</Subscription></EventTrigger>" } else { '' }
 
     $xml = @"
@@ -900,18 +985,19 @@ try {
     <LogonTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></LogonTrigger>
 
     <CalendarTrigger>
-      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
-      <Enabled>true</Enabled>
-      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
       <Repetition>
         <Interval>PT15M</Interval>
         <Duration>P1D</Duration>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
     </CalendarTrigger>
 
     <EventTrigger><Enabled>true</Enabled><Subscription>$q1</Subscription></EventTrigger>
     <EventTrigger><Enabled>true</Enabled><Subscription>$q2</Subscription></EventTrigger>
+    <EventTrigger><Enabled>true</Enabled><Subscription>$q5</Subscription></EventTrigger>
     <EventTrigger><Enabled>true</Enabled><Delay>PT10S</Delay><Subscription>$q3</Subscription></EventTrigger>
 $wlanTrigger
   </Triggers>
@@ -925,10 +1011,13 @@ $wlanTrigger
     <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
     <Enabled>true</Enabled>
   </Settings>
-  <Actions Context="Author"><Exec><Command>$ps</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -File "$scr"</Arguments></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>$psXml</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -File "$scrXml"</Arguments></Exec></Actions>
 </Task>
 "@
+    # The password may change as soon as the task exists: no automatic undo from here.
+    if ($lock) { $lock.Dispose(); $lock = $null }
     Register-ScheduledTask -TaskName 'win-roll-lock' -Xml $xml -Force | Out-Null
+    $taskRegistered = $true
 
     # ------------------------------------------------------------
     # 9. First run
@@ -939,10 +1028,19 @@ $wlanTrigger
     $firstRunCode = $LASTEXITCODE
     $logPath = Join-Path $Root 'log.txt'
     if (Test-Path $logPath) { Get-Content $logPath -Tail 5 }
-    if ($firstRunCode -ne 0) {
-        Write-Host "First run returned code $firstRunCode : check $logPath before locking the session." -ForegroundColor Red
+    # Exit code 0 is not enough: Windows must really accept the code that was announced.
+    $state   = Read-State
+    $applied = $state -and $state.User -eq $User -and $state.Mode -ne 'INIT' -and $state.Password -and
+               (Test-LocalCredential -User $User -Password ([string]$state.Password)) -ne $false
+    if ($firstRunCode -ne 0 -or -not $applied) {
+        Write-Host ''
+        Write-Host "The first run did not confirm the new password (code $firstRunCode)." -ForegroundColor Red
+        Write-Host "Do NOT lock or restart yet. Read $logPath, then run Setup\Install.cmd again or Setup\Uninstall.cmd." -ForegroundColor Red
+        Write-RecoveryHelp
+        Wait-BeforeExit 1
     }
     Write-Host "Done. Recovery account: $($rescue.Name). Test with Win+L before rebooting." -ForegroundColor Green
+    Write-RecoveryHelp
     Wait-BeforeExit 0
 }
 catch {
@@ -951,5 +1049,35 @@ catch {
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host '============================================================' -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
+
+    if ($lock) { $lock.Dispose(); $lock = $null }
+    if ($taskRegistered) {
+        Write-RecoveryHelp
+    } elseif ($priorInstall) {
+        # The previous task still exists: put it back in service rather than leave the code frozen.
+        if ($taskSuspended) {
+            Enable-ScheduledTask -TaskName 'win-roll-lock' -ErrorAction SilentlyContinue | Out-Null
+            Write-Host 'The existing scheduled task was turned back on.' -ForegroundColor Yellow
+        }
+    } else {
+        # Fresh install: the password was not touched. Undo what was done.
+        if ($policyTouched) {
+            try {
+                $h = @{}
+                $orig.Keys | ForEach-Object { $h[$_] = $orig[$_] }
+                Set-SecPolicyValues $h
+                Write-Host 'Security policy put back as it was.' -ForegroundColor Yellow
+                Remove-Item (Join-Path $Root 'policy_original.json'), (Join-Path $Root 'state.dat') -Force -ErrorAction SilentlyContinue
+            } catch {
+                Write-Host "Could not restore the security policy ($($_.Exception.Message)): run Setup\Uninstall.cmd." -ForegroundColor Red
+            }
+        }
+        Write-Host 'The password of the account was NOT changed.' -ForegroundColor Yellow
+        if ($createdNow.Count -gt 0) {
+            Write-Host "Accounts created by this run and kept: $($createdNow -join ', '). Setup\Uninstall.cmd can delete them." -ForegroundColor Yellow
+        } elseif (-not $policyTouched -and (Test-Path $Root) -and @(Get-ChildItem $Root -Force).Count -eq 0) {
+            Remove-Item $Root -Force -ErrorAction SilentlyContinue
+        }
+    }
     Wait-BeforeExit 1
 }

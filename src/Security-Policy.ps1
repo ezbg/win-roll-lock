@@ -3,11 +3,20 @@ Set-StrictMode -Version 2.0
 
 $script:PolicyKeys = @('MinimumPasswordAge', 'MaximumPasswordAge', 'MinimumPasswordLength', 'PasswordComplexity', 'PasswordHistorySize')
 
+# Un export vide passait inapercu : la strategie n'etait pas modifiee, et la sauvegarde de l'originale etait vide.
+function Export-SecPolicy {
+    param([Parameter(Mandatory)][string]$Path)
+    secedit /export /cfg $Path /areas SECURITYPOLICY /quiet | Out-Null
+    $code  = $LASTEXITCODE
+    $lines = @(Get-Content $Path)
+    if (@($lines | Where-Object { $_ -match '^\[System Access\]' }).Count -eq 0) { throw "secedit /export failed (code $code)" }
+    return $lines
+}
+
 function Get-SecPolicyValues {
     $tmp = [IO.Path]::GetTempFileName()
     try {
-        secedit /export /cfg $tmp /areas SECURITYPOLICY /quiet | Out-Null
-        $lines = Get-Content $tmp
+        $lines = Export-SecPolicy $tmp
         $res = @{}
         foreach ($k in $script:PolicyKeys) {
             $m = $lines | Select-String -Pattern "^\s*$k\s*=\s*(-?\d+)" | Select-Object -First 1
@@ -22,8 +31,7 @@ function Set-SecPolicyValues {
     $tmp = [IO.Path]::GetTempFileName()
     $db  = [IO.Path]::GetTempFileName()
     try {
-        secedit /export /cfg $tmp /areas SECURITYPOLICY /quiet | Out-Null
-        $c = @(Get-Content $tmp)
+        $c = Export-SecPolicy $tmp
         foreach ($k in $Values.Keys) {
             $line = "$k = $($Values[$k])"
             $exists = @($c | Where-Object { $_ -match "^\s*$k\s*=" }).Count -gt 0
@@ -49,5 +57,11 @@ function Set-RollingPolicy {
         MaximumPasswordAge    = -1
         MinimumPasswordAge    = 0
         PasswordHistorySize   = 0
+    }
+    # Une strategie de domaine (GPO) peut reprendre la main : mieux vaut s'arreter ici que laisser
+    # Windows refuser le code du jour plus tard.
+    $now = Get-SecPolicyValues
+    if ($now['PasswordComplexity'] -ne 0 -or $now['MinimumPasswordLength'] -ne 0) {
+        throw 'Windows kept its password complexity / minimum length rules (domain policy?): the daily code would be refused.'
     }
 }

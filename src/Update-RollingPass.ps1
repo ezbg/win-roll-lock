@@ -39,12 +39,13 @@ function Get-TargetPassword {
     return (Get-RollingPassword -LocalDate $localNow -Format ([string]$Cfg.Format) -Prefix ([string]$Cfg.Prefix))
 }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Global\win-roll-lock')
-$have  = $false
+$lock = $null
 try {
-    try { $have = $mutex.WaitOne(90000) }
-    catch [System.Threading.AbandonedMutexException] { $have = $true }   # instance precedente tuee : on reprend la main
-    if (-not $have) { Write-Log 'Mutex non obtenu, abandon' 'WARN'; exit 2 }
+    # L'apercu (DryRun) ne modifie rien : pas de verrou.
+    if (-not $DryRun) {
+        $lock = Enter-WRLLock -TimeoutMs 90000
+        if (-not $lock) { Write-Log 'Verrou non obtenu, abandon' 'WARN'; exit 2 }
+    }
 
     $cfg     = Get-Content (Get-WRLPath 'config.json') -Raw | ConvertFrom-Json
     $minYear = [int]$cfg.MinYear
@@ -78,11 +79,9 @@ try {
     $networkTried = $false
     if (-not $NoNetwork -and ($local.Mode -eq 'FALLBACK' -or -not $cacheFresh)) {
         $networkTried = $true
+        $sysUtc = [datetime]::UtcNow   # apres l'application locale, qui peut avoir pris plusieurs secondes
         $net = Get-NetworkTimeUtc -NtpServers @($cfg.NtpServers) -SystemUtc $sysUtc -MinYear $minYear
-        if ($net -and -not $DryRun) {
-            Set-Content -Path $lastSyncPath -Value ([datetime]::UtcNow.ToString('o')) -Encoding ASCII
-            $lastSync = [datetime]::UtcNow
-        }
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
     } elseif ($cacheFresh) {
         Write-Log 'Sync reseau ignoree (cache recent < 30 min)'
     }
@@ -92,20 +91,35 @@ try {
     # ------------------------------------------------------------
     $d = $local
     if ($net) {
-        # Le temps ecoule pendant les requetes est rattrape : on garde l'heure reseau "maintenant".
-        $netNow = $net.Utc.Add([datetime]::UtcNow - $sysUtc)
+        # Temps ecoule depuis la reponse, mesure au chronometre : l'horloge peut bouger entre-temps.
+        $netNow = $net.Utc.Add($elapsed.Elapsed)
         $d = Resolve-TimeDecision -NetworkUtc $netNow -SystemUtc ([datetime]::UtcNow) -LastKnownUtc $lastKnown -MinYear $minYear
         $d | Add-Member -NotePropertyName Reason -NotePropertyValue "Heure reseau confirmee ($($net.Confirmed))" -Force
 
         # Recalage de l'horloge Windows si ecart important (heure confirmee, donc sure)
-        $drift = ([datetime]::UtcNow - $netNow).TotalSeconds
-        if ([math]::Abs($drift) -gt 120 -and -not $DryRun) {
+        # Deux passages : SetLocalTime convertit avec le decalage ete / hiver de l'ANCIENNE date, donc une
+        # horloge repartie en janvier alors qu'on est en juillet reste fausse d'une heure apres le premier.
+        for ($i = 0; $i -lt 2 -and -not $DryRun; $i++) {
+            $netNow = $net.Utc.Add($elapsed.Elapsed)
+            $drift  = ([datetime]::UtcNow - $netNow).TotalSeconds
+            if ([math]::Abs($drift) -le 120) { break }
             try {
                 Set-Date -Date ([TimeZoneInfo]::ConvertTimeFromUtc($netNow, [TimeZoneInfo]::Local)) | Out-Null
                 Write-Log ("Horloge Windows recalee de {0:N0} s via {1}" -f (-$drift), $net.Source)
-            } catch { Write-Log "Set-Date a echoue: $($_.Exception.Message)" 'WARN' }
+            } catch { Write-Log "Set-Date a echoue: $($_.Exception.Message)" 'WARN'; break }
+        }
+
+        # Le cache ne vaut que si l'horloge locale est bonne maintenant : sinon les passages suivants
+        # calculeraient le code pendant 30 min avec une horloge fausse, sans revoir le reseau.
+        if (-not $DryRun -and [math]::Abs(([datetime]::UtcNow - $net.Utc.Add($elapsed.Elapsed)).TotalSeconds) -le 120) {
+            $lastSync = [datetime]::UtcNow
+            Set-Content -Path $lastSyncPath -Value $lastSync.ToString('o') -Encoding ASCII
         }
     }
+
+    # Sans reseau, l'heure retenue datait du debut du passage : apres plusieurs secondes de timeouts,
+    # minuit peut etre passe entre-temps.
+    if (-not $net -and $d.Mode -ne 'FALLBACK') { $d.Utc = [datetime]::UtcNow }
 
     $target = Get-TargetPassword $d $cfg
 
@@ -156,6 +170,5 @@ catch {
     exit 1
 }
 finally {
-    if ($have) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
+    if ($lock) { $lock.Dispose() }
 }
