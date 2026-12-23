@@ -610,14 +610,7 @@ try {
                     continue
                 }
 
-                $ok = Invoke-WithSpinner -Message 'Checking password' -Arguments @($rn, $plain, $env:COMPUTERNAME) -ScriptBlock {
-                    param($u, $p, $c)
-                    try {
-                        Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-                        $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine', $c)
-                        return [bool]$ctx.ValidateCredentials($u, $p, [System.DirectoryServices.AccountManagement.ContextOptions]::Negotiate)
-                    } catch { return $false }
-                }
+                $ok = (Test-LocalCredential -User $rn -Password $plain) -eq $true
 
                 if ($ok) {
                     try {
@@ -770,14 +763,7 @@ try {
                 continue
             }
 
-            $ok = Invoke-WithSpinner -Message 'Checking password' -Arguments @($User, $inp, $env:COMPUTERNAME) -ScriptBlock {
-                param($u, $p, $c)
-                try {
-                    Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-                    $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine', $c)
-                    return [bool]$ctx.ValidateCredentials($u, $p, [System.DirectoryServices.AccountManagement.ContextOptions]::Negotiate)
-                } catch { return $false }
-            }
+            $ok = (Test-LocalCredential -User $User -Password $inp) -eq $true
 
             if ($ok) {
                 Write-Host '   Current password verified.' -ForegroundColor Green
