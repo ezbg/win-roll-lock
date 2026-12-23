@@ -68,7 +68,7 @@ Describe 'Vrai Windows' -Skip:(-not $ci) {
     It 'change le mot de passe avec l ancien, sans reinitialisation' {
         Save-State @{ User = $user; Password = $p1; Mode = 'SYNC' }
         $r = Invoke-PasswordApply -User $user -Target $p2 -Mode 'SYNC'
-        $r.Method | Should -Be 'CHANGE'
+        $r.Method | Should -Be 'CHANGE' -Because ((Get-Content (Join-Path $root 'log.txt') -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' // ')
         $r.Verified | Should -BeTrue
         Test-LocalCredential -User $user -Password $p2 | Should -BeTrue
         Test-LocalCredential -User $user -Password $p1 | Should -BeFalse
@@ -77,7 +77,7 @@ Describe 'Vrai Windows' -Skip:(-not $ci) {
     It 'reprend apres une coupure entre le changement et la sauvegarde' {
         Save-State @{ User = $user; Password = 'ancien-code'; Pending = $p2; Mode = 'SYNC' }
         $r = Invoke-PasswordApply -User $user -Target $p1 -Mode 'SYNC'
-        $r.Method | Should -Be 'CHANGE'
+        $r.Method | Should -Be 'CHANGE' -Because ((Get-Content (Join-Path $root 'log.txt') -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' // ')
         Test-LocalCredential -User $user -Password $p1 | Should -BeTrue
     }
 }

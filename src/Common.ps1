@@ -406,15 +406,15 @@ function Test-AccountLocked {
 function Unlock-Account {
     param([Parameter(Mandatory)][string]$User)
     $u = [ADSI]"WinNT://$env:COMPUTERNAME/$User,user"
-    [void]$u.InvokeSet('IsAccountLocked', $false)
-    [void]$u.CommitChanges()
+    $null = $u.InvokeSet('IsAccountLocked', $false)
+    $null = $u.CommitChanges()
 }
 
 # Isole pour pouvoir etre remplace dans les tests.
 function Invoke-AdsiChangePassword {
     param([string]$User, [string]$Old, [string]$New)
     $u = [ADSI]"WinNT://$env:COMPUTERNAME/$User,user"
-    [void]$u.ChangePassword($Old, $New)
+    $null = $u.ChangePassword($Old, $New)
 }
 
 # Retourne 'CHANGE' (avec ancien mot de passe, DPAPI preserve) ou 'RESET' (reinitialisation admin).
