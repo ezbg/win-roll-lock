@@ -39,6 +39,16 @@ No configuration needed — the script picks the right one for you on install.
 
 ---
 
+## 🔓 How secure is it? Read this first
+
+**The daily code is a date. Anyone who knows this tool is installed knows your password.** Even without knowing the format, there are only 366 possible codes.
+
+It stops someone who watched you type yesterday's code, or a curious person who has never heard of win-roll-lock. It does **not** stop a person who knows the principle, and it is weaker than a long fixed password. The same code also opens network access to the PC (file sharing, Remote Desktop) if you enabled it: turn Remote Desktop off, or do not use this tool on that account.
+
+If you need real protection, use a long password, Windows Hello and BitLocker. The `-Prefix` option (`Install.cmd -Prefix "something"`) puts a fixed secret in front of the date: the password becomes `something0410`.
+
+---
+
 ## 🚀 Install
 
 > **Just double-click `Setup\Install.cmd`** — nothing else to do.
@@ -50,11 +60,25 @@ The script will:
 2. Show a short explanation of the **MasterCode** and ask you to pick one
 3. Let you **pick a local account** from a menu (or create a new one)
 4. Verify everything, show the **target password for today**, and ask for confirmation
-5. Set up the scheduled task and apply the password
+5. Set up the scheduled task and apply the password, then check that Windows accepts it
+
+Nothing is changed before you confirm the target password in step 4 (except the accounts you chose to create, and the password of the recovery account if you asked for a new one). If the installer fails before the task exists, it puts the security policy back and your password is unchanged. If it is cut later (window closed, power loss), run `Install.cmd` again, or `Uninstall.cmd` to go back.
 
 > ⚠️ **Note down the MasterCode** and the **recovery account password** somewhere offline — they are your way back in if anything goes wrong.
 
 > 💡 **Test with `Win + L`** right after install, **before** any reboot.
+
+---
+
+## 🆘 Locked out? Try in this order
+
+1. The code of the day (`ddMM` or `MMdd`, as chosen at install).
+2. The code of the **day before**: the task may not have run yet since midnight. Wait a few seconds and try again too.
+3. The **MasterCode**, if the logon banner says that the clock is wrong.
+4. If the install was interrupted: your previous password.
+5. The **recovery account**: sign in with it, run `Setup\Uninstall.cmd` and set a new fixed password. By hand, in an administrator PowerShell: `Set-LocalUser -Name <account> -Password (Read-Host -AsSecureString)`. This last command erases the passwords saved in the account (browsers, Credential Manager).
+
+After 10 wrong tries Windows locks the account for 10 minutes (Windows 11 default). Wait, the code itself is not affected.
 
 ---
 
@@ -73,12 +97,13 @@ The script will:
 
 The script will:
 
-1. Ask for confirmation
-2. Stop and remove the scheduled task
-3. Offer to delete the accounts it created
-4. Ask for a fixed password (if the account still exists)
-5. Restore the original security policy (from the backup made at install), *after* the fixed password so a short one is still accepted
-6. Clean up its files
+1. Ask for confirmation, then whether to delete the accounts it created (never the last enabled administrator)
+2. Ask for a fixed password (if the account stays) and apply it
+3. Remove the scheduled task, only once the fixed password is in place
+4. Restore the original security policy (from the backup made at install), *after* the fixed password so a short one is still accepted
+5. Delete the accounts you agreed to delete, then its files
+
+If it is interrupted, run it again. It also works after an incomplete install or with a damaged `config.json`.
 
 Use `-KeepFiles` if you want to preserve `C:\ProgramData\win-roll-lock\` for inspection.
 
@@ -99,7 +124,7 @@ The MasterCode is **never** valid when the clock is fine. It's a safety net, not
 
 ## 🔁 Reliability — when does the password actually refresh?
 
-The scheduled task fires on **9 triggers**, so the daily code is always up to date when you need it:
+The scheduled task fires on **10 triggers** (9 without Wi-Fi):
 
 | Trigger | What it catches |
 |---|---|
@@ -110,6 +135,7 @@ The scheduled task fires on **9 triggers**, so the daily code is always up to da
 | `CalendarTrigger` + `Repetition` (every 15 min) | Baseline — guarantees a refresh at most 15 min after midnight |
 | `EventTrigger` — Power-Troubleshooter / EventID 1 | Wake from sleep / Modern Standby (no delay) |
 | `EventTrigger` — Kernel-Power / EventID 107 | Legacy sleep resume (no delay) |
+| `EventTrigger` (Kernel-Boot / EventID 27) | Start with *fast startup*, where Windows does not fire `BootTrigger` |
 | `EventTrigger` — NetworkProfile / EventID 10000 | Network profile change |
 | `EventTrigger` — WLAN-AutoConfig / EventID 8001 | Wi-Fi reconnection (only added if the machine has Wi-Fi) |
 
@@ -134,21 +160,24 @@ A network cache (`last_sync.txt`) limits NTP queries to once every 30 minutes, s
 
 **The state is only saved once the new password is verified.** If Windows refuses it (or the password was changed by hand), the next run fixes it instead of believing it is up to date.
 
+**Saved passwords are protected.** The task changes the password with the old one, so browser passwords and Credential Manager keep working. An admin reset, which would erase them, is the last resort. The state file records both the old and the new code before each change, so a power cut in the middle does not force a reset, and an account locked by wrong guesses is unlocked at the next code change.
+
 ---
 
 ## 🗂️ What gets created
 
-Everything lives in `C:\ProgramData\win-roll-lock\` (admin-only):
+Everything lives in `C:\ProgramData\win-roll-lock\`. Only SYSTEM and administrators can open it, from its creation: the task runs these scripts as SYSTEM. A folder with other permissions found at this place is moved aside, never reused.
 
 | File | Purpose |
 |---|---|
-| `config.json` | Settings (account, format, MasterCode, NTP servers) |
+| `config.json` | Settings (account, format, MasterCode **in clear text**, NTP servers) |
 | `state.dat` | Encrypted state (machine DPAPI) — last applied password |
 | `last_known_time.txt` | Last known-valid UTC instant (guards against clock rollback) |
 | `last_sync.txt` | Timestamp of the last successful network sync (NTP cache) |
 | `created_accounts.json` | Accounts created by the installer (offered for removal at uninstall) |
 | `policy_original.json` | Backup of the local security policy, restored at uninstall |
-| `log.txt` | Rolling log (auto-rotated at 512 KB) |
+| `log.txt` | Rolling log (auto-rotated at 512 KB), never contains a password |
+| `run.lock` | Prevents two runs at the same time |
 | `src\` | Scripts run by the scheduled task |
 
 Plus a **scheduled task** named `win-roll-lock`, running under `SYSTEM`.
@@ -157,12 +186,20 @@ Plus a **scheduled task** named `win-roll-lock`, running under `SYSTEM`.
 
 ## ⚠️ Limitations
 
+- **The code is guessable** by anyone who knows the principle (see [How secure is it?](#-how-secure-is-it-read-this-first))
 - **Local account only** (no Microsoft / Azure AD)
 - **Windows Hello** stays separate — use the **Password** option at the logon screen
 - A BIOS clock running **ahead** without network can't be detected
 - Password complexity and minimum length are disabled **machine-wide** while installed (required for `ddMM`-style passwords)
 - HTTP time fallback temporarily bypasses TLS certificate validation (documented in `Time-Sync.ps1`); a time from it is only used when confirmed by the clock or a second source
 - Doesn't protect against a malicious admin
+- In Safe Mode the task does not run: the password is the last code applied
+
+---
+
+## 🧪 Tests
+
+`pwsh tests/Run-Tests.ps1` (PowerShell 7, any OS) runs the real scripts against a simulated Windows: normal install, interruption at each step, cancelled re-install, interrupted uninstall, locked account, wrong clock. It touches nothing on the machine. It does not cover the real Windows APIs (permissions, account changes, Task Scheduler): test those in a VM.
 
 ---
 
