@@ -4,7 +4,7 @@
     ExcludeRules = @(
         # Set-LocalUser exige une SecureString : elle est construite depuis le code du jour.
         'PSAvoidUsingConvertToSecureStringWithPlainText',
-        # Test-LocalCredential(User, Password) : PrincipalContext.ValidateCredentials n'accepte que des strings.
+        # Test-LocalCredential(User, Password) : LogonUser n'accepte que des strings.
         'PSAvoidUsingUsernameAndPasswordParams'
     )
 }

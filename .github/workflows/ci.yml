@@ -26,3 +26,14 @@ jobs:
           Import-Module Pester -MinimumVersion 5.5
           $res = Invoke-Pester -Path .\tests -Output Detailed -PassThru
           if ($res.FailedCount -gt 0) { exit 1 }
+
+  simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # les tests de mise a jour relisent la premiere version
+
+      - name: Vrais scripts sur un Windows simule
+        shell: pwsh
+        run: ./tests/Run-Tests.ps1
