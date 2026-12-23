@@ -80,4 +80,19 @@ Describe 'Vrai Windows' -Skip:(-not $ci) {
         $r.Method | Should -Be 'CHANGE' -Because ((Get-Content (Join-Path $root 'log.txt') -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' // ')
         Test-LocalCredential -User $user -Password $p1 | Should -BeTrue
     }
+    It 'DIAG' {
+        Add-Type -Namespace WRL -Name N -MemberDefinition '[DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool LogonUserW(string u, string d, string p, int t, int v, out IntPtr h); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);'
+        function L($p, $t) { $h = [IntPtr]::Zero; $ok = [WRL.N]::LogonUserW($user, '.', $p, $t, 0, [ref]$h); $e = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); if ($ok) { [void][WRL.N]::CloseHandle($h); 'ok' } else { "err$e" } }
+        $child = { param($p) $src = (Resolve-Path (Join-Path $PSScriptRoot '..\src\Common.ps1')).Path; & powershell -NoProfile -Command ". '$src'; Test-LocalCredential -User '$user' -Password '$p'" }
+        $a = 'Cc3!' + [guid]::NewGuid().ToString('N').Substring(0, 10); $b = 'Dd4!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+        Set-LocalUser -Name $user -Password (ConvertTo-SecureString $a -AsPlainText -Force)
+        $o = @("lock=$(Test-AccountLocked -User $user)")
+        foreach ($s in @(@('a bon', $a), @('b faux', $b))) { $w = [Diagnostics.Stopwatch]::StartNew(); $r = Test-LocalCredential -User $user -Password $s[1]; $o += "$($s[0]) VC=$r $($w.ElapsedMilliseconds)ms net=$(L $s[1] 3) inter=$(L $s[1] 2)" }
+        Set-LocalUser -Name $user -Password (ConvertTo-SecureString $b -AsPlainText -Force)
+        foreach ($s in @(@('b bon', $b), @('a faux', $a))) { $w = [Diagnostics.Stopwatch]::StartNew(); $r = Test-LocalCredential -User $user -Password $s[1]; $o += "$($s[0]) VC=$r $($w.ElapsedMilliseconds)ms enfant=$(& $child $s[1]) net=$(L $s[1] 3) inter=$(L $s[1] 2)" }
+        Start-Sleep 15
+        $o += "b bon apres 15s VC=$(Test-LocalCredential -User $user -Password $b) a faux VC=$(Test-LocalCredential -User $user -Password $a) lock=$(Test-AccountLocked -User $user)"
+        $o += (net accounts | Out-String) -replace '\s+', ' '
+        ($o -join ' ## ') | Should -Be 'x'
+    }
 }
