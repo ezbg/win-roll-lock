@@ -345,26 +345,60 @@ function Read-State {
     }
 }
 
+# LogonUserW, declare sans Add-Type -MemberDefinition : pas de compilation (donc pas d'attente apres une
+# mise en veille) ni de DLL temporaire executee par SYSTEM.
+function Get-WRLLogonApi {
+    if ($script:WRLLogonApi) { return $script:WRLLogonApi }
+    $name = New-Object Reflection.AssemblyName('WRLNative')
+    $mod  = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('WRLNative')
+    $type = $mod.DefineType('WRLNative.Api', [Reflection.TypeAttributes]'Public, Class')
+    $ctor = [Runtime.InteropServices.DllImportAttribute].GetConstructor([type[]]@([string]))
+    $fields = [Reflection.FieldInfo[]]@([Runtime.InteropServices.DllImportAttribute].GetField('SetLastError'), [Runtime.InteropServices.DllImportAttribute].GetField('CharSet'))
+    $values = [object[]]@($true, [Runtime.InteropServices.CharSet]::Unicode)
+    foreach ($f in @(
+            @('LogonUserW', 'advapi32.dll', [type[]]@([string], [string], [string], [int], [int], [IntPtr].MakeByRefType())),
+            @('CloseHandle', 'kernel32.dll', [type[]]@([IntPtr])))) {
+        $m = $type.DefineMethod($f[0], [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [bool], $f[2])
+        $m.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($ctor, [object[]]@($f[1]), $fields, $values)))
+    }
+    $script:WRLLogonApi = $type.CreateType()
+    return $script:WRLLogonApi
+}
+$script:WRLLogonApi = $null
+
 # Verifie qu'un couple utilisateur/mot de passe local est valide.
 # Retourne $true (valide), $false (refuse) ou $null (verification impossible, ex: service
 # pas encore pret au demarrage). Ne JAMAIS traiter $null comme un refus : cela declencherait
 # une reinitialisation admin inutile, qui detruit les cles DPAPI de l'utilisateur
 # (mots de passe enregistres du navigateur, Gestionnaire d'identification, EFS...).
-# NB : le warning PSScriptAnalyzer PSAvoidUsingPlainTextForPassword est volontairement
-# supprime ici. PrincipalContext.ValidateCredentials() n'accepte qu'une string, pas une
-# SecureString : impossible de faire autrement pour valider un mot de passe local.
+# Avant : PrincipalContext.ValidateCredentials. Mesure sur un vrai Windows : apres un refus, il continue a
+# refuser un mot de passe devenu bon (encore 15 s plus tard, et depuis un autre processus), ce qui
+# provoquait justement cette reinitialisation. LogonUser repond juste.
+# NB : PSAvoidUsingPlainTextForPassword est supprime volontairement, LogonUser n'accepte qu'une chaine.
 # Le plaintext vit le temps de l'appel, il n'est ni logge ni persiste.
 function Test-LocalCredential {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
-        Justification = 'PrincipalContext.ValidateCredentials requires a plain string')]
+        Justification = 'LogonUser requires a plain string')]
     param(
         [Parameter(Mandatory)][string]$User,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Password
     )
     try {
-        Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-        $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine', $env:COMPUTERNAME)
-        return [bool]$ctx.ValidateCredentials($User, $Password, [System.DirectoryServices.AccountManagement.ContextOptions]::Negotiate)
+        $api = Get-WRLLogonApi
+        $code = 0
+        foreach ($logon in 3, 2) {   # reseau, puis interactif si le compte n'a pas le droit d'ouvrir une session reseau
+            $h = [IntPtr]::Zero
+            $ok = $api::LogonUserW($User, '.', $Password, $logon, 0, [ref]$h)
+            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if ($ok) { $null = $api::CloseHandle($h); return $true }
+            if ($code -ne 1385) { break }
+        }
+        # 1326 : mauvais mot de passe. 1909 : compte verrouille (l'appelant le teste a part).
+        if ($code -in 1326, 1909) { return $false }
+        # Mot de passe juste, mais expire ou a changer a la prochaine ouverture de session.
+        if ($code -in 1330, 1907) { return $true }
+        Write-Log "Verification du mot de passe impossible: erreur Windows $code" 'WARN'
+        return $null
     } catch {
         Write-Log "Verification du mot de passe impossible: $($_.Exception.Message)" 'WARN'
         return $null
